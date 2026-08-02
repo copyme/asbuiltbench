@@ -1,18 +1,50 @@
 # asbuiltbench
 
 Turn an IFC building model into simulated laser-scan point clouds where **every
-point is labelled with the element it came from**, using
-[HELIOS++](https://github.com/3dgeo-heidelberg/helios).
+point is labelled with the element it came from**, then score a detection method
+against them. Built on [HELIOS++](https://github.com/3dgeo-heidelberg/helios).
 
-Real scans have no such labels — someone has to annotate them by hand. Here the
-label is free and exact: each IFC element becomes its own scene part, and
-HELIOS++ records that part's id on every simulated return.
+Real scans carry no such labels — someone has to annotate them by hand, and for
+a 2000-element building nobody does. Here the label is free and exact: each IFC
+element becomes its own scene part, and the simulator records that part's id on
+every return. That makes it possible to build a benchmark where the answer is
+known by construction rather than by annotation.
 
-On top of that you can make the simulated building differ from the design
-(displaced, leaning, wrong section), and scan it at a chosen point in a
-construction schedule so only some elements exist yet. Both are recorded in a
-ground-truth table, so a detection or verification method can be scored against
-exactly what was done.
+## What it does
+
+**Extracts** each IFC element as its own mesh, keeping the original face
+polygons instead of triangulating them, and shifts georeferenced models so
+float32 tools don't collapse them.
+
+**Fabricates a plausible as-built model** — elements displaced off their
+gridlines, leaning out of plumb, cast the wrong section — either at real
+construction tolerances (~25 mm, EN 13670 / ACI 117) or exaggerated enough to be
+unmistakable in a scan. Only some elements are touched, and every change is
+recorded exactly.
+
+**Reconstructs the construction sequence** from the geometry, working out which
+element bears on which so columns precede the slabs they carry, then produces
+the model as it stood on any given day. Reads `IfcTask` dates if the model has
+them.
+
+**Plans where to put the scanner**, following Noichl et al. (2024): candidate
+stations on every standable surface, ray-cast visibility, the published quality
+criteria (range, incidence angle, point density), and a minimal set chosen by
+greedy or oscillating search.
+
+**Simulates the scan** with a FARO Focus S 350 profile built from the published
+tech sheet, choosing indoor or outdoor settings per station automatically, and
+collects the result as one labelled cloud — optionally with exact per-point
+surface normals, which the simulator itself does not provide.
+
+**Scores any detection method** against the result: detection, point labelling,
+translation, rotation, dimension and deviation flagging, each 0–100, written to
+CSV and Excel. Method-independent by construction — a method takes part by
+naming elements and saying what it found.
+
+Each stage is optional and they compose: skip the deviations for a
+purely-geometric detection test, skip the schedule for a finished building, or
+use the extraction alone to get per-element meshes out of an IFC.
 
 ---
 
