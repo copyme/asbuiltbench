@@ -76,6 +76,8 @@ __all__ = [
     "ScanCampaign",
     "write_point_cloud_ply",
     "ground_truth_normals",
+    "class_colours",
+    "CLASS_COLOURS",
 ]
 
 _MESH_EXT = (".ply", ".obj")
@@ -1006,6 +1008,17 @@ class ScanCampaign:
                 pass
         return removed
 
+    def _class_map(self, id_field: str) -> Dict[int, str]:
+        """``object_id -> IFC class``, for colouring."""
+        gt = os.path.join(os.path.dirname(self.scene_path or ""), "ground_truth.csv")
+        out: Dict[int, str] = {}
+        if self.scene_path and os.path.exists(gt):
+            with open(gt) as fh:
+                for row in csv.DictReader(fh):
+                    key = int(row["master_id" if id_field == "master" else "object_id"])
+                    out[key] = row.get("ifc_class", "")
+        return out
+
     def _mesh_paths(self, id_field: str) -> Dict[int, str]:
         """``object_id -> mesh file`` for normal lookup, from ground_truth.csv."""
         gt = os.path.join(os.path.dirname(self.scene_path or ""), "ground_truth.csv")
@@ -1041,6 +1054,7 @@ class ScanCampaign:
         merge: bool = True,
         id_field: str = "master",
         normals: bool = False,
+        colour: bool = False,
         prune_empty: bool = True,
         binary: bool = True,
         report: bool = True,
@@ -1069,6 +1083,12 @@ class ScanCampaign:
         ``prune_empty=True`` (default) first deletes the zero-length files
         HELIOS++ leaves in the output directory -- see
         :meth:`_prune_empty_outputs`.
+
+        ``colour=True`` adds ``red green blue`` -- a synthetic per-class
+        colour (white columns, grey slabs, orange walls) varied per element
+        so adjacent same-class objects are distinguishable in a viewer. It
+        is decoration: HELIOS++ exports no colour, and these values carry
+        no measurement. See :func:`class_colours`.
 
         ``normals=True`` adds ``nx ny nz incidence_deg`` -- the *exact*
         face normal of the element each point hit, looked up from that
@@ -1110,6 +1130,7 @@ class ScanCampaign:
 
         to_master, to_gid = self._id_map()
         mesh_of = self._mesh_paths(id_field) if normals else {}
+        class_of = self._class_map(id_field) if colour else {}
         known = set(to_master)
         written: List[str] = []
         merged: List[np.ndarray] = []
@@ -1139,6 +1160,10 @@ class ScanCampaign:
 
                 # Which station a point came from, kept through the merge.
                 arr = np.column_stack([arr, np.full(len(arr), i, dtype=np.float64)])
+                if colour:
+                    arr = np.column_stack(
+                        [arr, class_colours(arr[:, 8], class_of)]
+                    )
                 if normals:
                     pos = self.positions[i] if i < len(self.positions) else None
                     origins = (
@@ -1371,6 +1396,75 @@ def ground_truth_normals(
     return normals, incidence
 
 
+# Per-class base colours for the synthetic colouring in :func:`class_colours`.
+# RGB 0-255. Anything not listed falls back to CLASS_COLOUR_DEFAULT.
+CLASS_COLOURS: Dict[str, Tuple[int, int, int]] = {
+    # Not pure white: the per-element variation is multiplicative, so a base
+    # at 250 would be clipped by the 255 ceiling on every upward draw and the
+    # columns would only ever vary downward -- measured, two columns 3 levels
+    # apart instead of the intended ~25. 224 leaves headroom both ways.
+    "IfcColumn": (224, 224, 220),          # white
+    "IfcSlab": (128, 128, 132),            # grey
+    "IfcRoof": (110, 112, 118),
+    "IfcWall": (226, 137, 46),             # orange
+    "IfcWallStandardCase": (226, 137, 46),
+    "IfcBeam": (150, 170, 200),
+    "IfcStair": (170, 150, 190),
+    "IfcStairFlight": (170, 150, 190),
+    "IfcRamp": (170, 150, 190),
+    "IfcBuildingElementProxy": (150, 150, 150),
+}
+CLASS_COLOUR_DEFAULT: Tuple[int, int, int] = (190, 190, 190)
+
+
+def class_colours(
+    object_ids: np.ndarray,
+    class_of: Dict[int, str],
+    element_spread: float = 0.12,
+    point_spread: float = 0.02,
+    seed: int = 0,
+) -> np.ndarray:
+    """Per-point RGB from each point's IFC class, varied per element.
+
+    A flat colour per class makes a rendered cloud unreadable: fifty white
+    columns merge into one white mass and you cannot see where one ends
+    and the next begins. So the class colour is the *base*, and each
+    element is shifted from it by a fixed amount derived from its own id --
+    deterministic, so the same element is the same shade in every epoch and
+    every re-run, which matters when comparing two clouds side by side.
+
+    ``element_spread`` is the per-element variation as a fraction of full
+    scale; ``point_spread`` adds a little per-point noise so large flat
+    surfaces do not read as posterised blocks. Both are multiplicative
+    about the base colour, so light classes stay light and dark stay dark.
+
+    These colours are decoration, not data: HELIOS++ does not export RGB
+    (its point record is X Y Z intensity echoWidth returnNumber
+    numberOfReturns fullwaveIndex hitObjectId class gpsTime), and no
+    material information is carried through the simulation. Anything
+    measured from these values would be measuring this function.
+    """
+    ids = object_ids.astype(np.int64)
+    uniq = np.unique(ids)
+    out = np.zeros((len(ids), 3), dtype=np.float64)
+
+    for oid in uniq:
+        base = np.array(
+            CLASS_COLOURS.get(class_of.get(int(oid), ""), CLASS_COLOUR_DEFAULT),
+            dtype=np.float64,
+        )
+        # One draw per element, from its id: stable across runs and epochs.
+        rng = np.random.default_rng(abs(int(oid)) * 2654435761 + seed)
+        factor = 1.0 + rng.uniform(-element_spread, element_spread)
+        mask = ids == oid
+        out[mask] = base * factor
+
+    if point_spread > 0:
+        rng = np.random.default_rng(seed + 1)
+        out *= 1.0 + rng.uniform(-point_spread, point_spread, size=(len(ids), 1))
+    return np.clip(out, 0, 255)
+
+
 # HELIOS++ extended ASCII output column order.
 _HELIOS_COLS = (
     "x", "y", "z", "intensity", "echo_width", "return_number",
@@ -1379,6 +1473,9 @@ _HELIOS_COLS = (
     # Appended by collect(): which scan position produced the point, so a
     # merged cloud is still separable by station.
     "scan_position",
+    # Appended by collect(colour=True): synthetic per-class colour, for
+    # looking at the cloud. Not measured data -- see class_colours().
+    "red", "green", "blue",
     # Appended by collect(normals=True): exact face normal of the element
     # the point hit, and the beam's incidence angle on it.
     "nx", "ny", "nz", "incidence_deg",
@@ -1427,6 +1524,9 @@ def write_point_cloud_ply(
         "classification": ("uchar", "u1"),
         "gps_time": ("double", "<f8"),
         "scan_position": ("int", "<i4"),
+        "red": ("uchar", "u1"),
+        "green": ("uchar", "u1"),
+        "blue": ("uchar", "u1"),
         "nx": ("float", "<f4"),
         "ny": ("float", "<f4"),
         "nz": ("float", "<f4"),
@@ -1526,6 +1626,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--keep-empty", action="store_true",
                    help="keep the zero-length legNNN_trajectory.txt files "
                         "HELIOS++ writes for static platforms")
+    p.add_argument("--colour", "--color", dest="colour", action="store_true",
+                   help="add synthetic per-class RGB (white columns, grey "
+                        "slabs, orange walls), varied per element so adjacent "
+                        "objects are distinguishable; decoration, not data")
     p.add_argument("--normals", action="store_true",
                    help="add exact per-point surface normals and incidence "
                         "angle, looked up from the element each point hit")
@@ -1597,6 +1701,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             per_position=a.per_position,
             id_field=a.id_field,
             normals=a.normals,
+            colour=a.colour,
             prune_empty=not a.keep_empty,
         ):
             print("  ->", f)

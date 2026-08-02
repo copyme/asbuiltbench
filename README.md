@@ -385,6 +385,23 @@ recoverable from it at any time through the `scan_position` field, so keeping
 both is duplication. `--per-position` writes them out as separate files too;
 `--no-merge` skips the merged one.
 
+### Colour
+
+`--colour` adds `red green blue` to the clouds — white columns, grey slabs,
+orange walls, from `CLASS_COLOURS`. Each element is shifted from its class base
+by a fixed amount derived from its own id, so fifty adjacent white columns do
+not merge into one white mass: across 50 columns that gives ~36 distinguishable
+shades while all of them still read as white. The shift is deterministic, so the
+same element is the same shade in every epoch and every re-run — which is what
+makes two clouds comparable side by side.
+
+**HELIOS++ exports no colour.** Its point record is `X Y Z intensity echoWidth
+returnNumber numberOfReturns fullwaveIndex hitObjectId class gpsTime`, and no
+material information survives the simulation. These values are assigned
+afterwards from each point's known element, so they are decoration for looking
+at the cloud — anything measured from them would be measuring the colouring
+function.
+
 ### Per-point normals
 
 HELIOS++ does not export normals. Its point record is
