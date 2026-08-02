@@ -359,3 +359,13 @@ otherwise every method scores near 100 and the comparison says nothing.
 
 Vary one at a time. Reporting a score without the settings that produced it is
 not a result.
+
+---
+
+## Credits
+
+Part of `asbuiltbench`, whose first version was created by **Vaibhav Seth around
+2022**. The benchmarking framework described here was added later and
+**accelerated using Claude AI** under time and budget constraints; the scoring
+choices and their justifications are documented above and in `benchmark.py` so
+they can be argued with rather than assumed.

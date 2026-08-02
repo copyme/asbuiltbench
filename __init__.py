@@ -1,10 +1,29 @@
 """asbuiltbench
 
-Generate object-detection ground-truth point clouds from IFC-extracted mesh
-elements (PLY/OBJ/...) using HELIOS++, with control over local rigid
-transformations, noise and missing data.
+Generate benchmark datasets for as-built verification and object detection on
+point clouds: IFC -> per-element geometry -> as-built deviations -> construction
+schedule -> scan planning -> simulated labelled scan -> scored comparison.
 
-See README.md for the full workflow and usage.
+Every simulated point carries the id of the IFC element it came from, and every
+difference between the as-designed and as-built models is recorded, so a
+detection method can be scored against exactly what was done.
+
+History
+-------
+The first version of this work -- **AutoHelios**, scripts driving HELIOS++ from
+IFC-derived geometry -- was created by Vaibhav Seth around 2022; ``scene.py``,
+``spec.py``, ``survey.py`` and ``pipeline.py`` descend from it. The package was
+renamed from ``autohelios`` to ``asbuiltbench`` to reflect its current scope:
+HELIOS++ is now one replaceable component of a pipeline whose purpose is
+benchmarking, not scan simulation alone.
+
+Later development (polygonal IFC extraction, viewpoint planning, as-built
+deviations, construction scheduling, layered scenepart directories and the
+benchmarking framework) was accelerated using Claude AI under time and budget
+constraints. Measurements behind the design decisions are quoted in the module
+docstrings so they can be re-checked rather than taken on trust.
+
+See README.md for the workflow and BENCHMARKING.md for evaluating a method.
 """
 from .ifc_to_ply import (
     ExtractedElement,

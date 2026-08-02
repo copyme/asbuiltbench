@@ -539,6 +539,28 @@ kept for compatibility; the CLI above supersedes them.
 See `requirements.txt`, plus HELIOS++ itself
 (`conda install -c conda-forge helios`).
 
+## History and credits
+
+The first version of this work — **AutoHelios**, scripts for driving HELIOS++
+from IFC-derived geometry — was created by **Vaibhav Seth around 2022**. The
+scene/survey generation, the scanner-spec format and the per-element
+ground-truth idea all originate there, and the current `scene.py`, `spec.py`,
+`survey.py` and `pipeline.py` are direct descendants of that code.
+
+The package was renamed from `autohelios` to **`asbuiltbench`** to reflect what
+it became. "AutoHelios" named the tool it automated, but HELIOS++ is now one
+replaceable component of a longer pipeline — extraction, deviation modelling,
+scheduling, scan planning and scoring — and the name said nothing about the
+benchmarking that is now the point of it.
+
+Subsequent development — polygonal IFC extraction, viewpoint planning, as-built
+deviations, construction scheduling, layered scenepart directories and the
+benchmarking framework — was **accelerated using Claude AI** under time and
+budget constraints. Design decisions, measurements and the choice of what to
+verify were driven by the project; the AI was used to implement and to test
+them quickly. Where a decision rests on a measurement, the measurement is quoted
+in the code or the docs so it can be re-checked rather than taken on trust.
+
 ## Reference
 
 Noichl, Lichti & Borrmann (2024), *Automating adaptive scan planning for static
