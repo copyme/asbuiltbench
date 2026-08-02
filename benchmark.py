@@ -71,6 +71,7 @@ __all__ = [
     "COLUMN_ALIASES",
     "benchmark",
     "write_report",
+    "class_breakdown",
 ]
 
 
@@ -239,7 +240,7 @@ def load_detections_mapped(
             low = {k.strip().lower(): v for k, v in row.items() if k}
             key = str(low.get(picked["element"], "")).strip()
             if element_from_path and key:
-                key = os.path.splitext(os.path.basename(key))[0]
+                key = _stem(key)
 
             det_col = picked.get("detected")
             raw_det = low.get(det_col, "1") if det_col else "1"
@@ -322,6 +323,34 @@ class BenchmarkResult:
         return "\n".join(lines)
 
 
+#: Extensions ``_stem`` will strip. A whitelist, not ``os.path.splitext``.
+_MESH_EXT = (".ply", ".obj", ".stl", ".off", ".xyz", ".pcd", ".las", ".laz",
+             ".txt", ".csv")
+
+
+def _stem(path: str) -> str:
+    """Filename without directory or *mesh* extension.
+
+    ``os.path.splitext`` cannot be used here. IFC element names routinely
+    contain dots -- "150mm THICK R.C. SLAB" is a real one -- and splitext
+    strips from the *last* dot regardless of what follows it, turning
+    ``IfcSlab_Floor_150mm_THICK_R.C._SLAB_4000488_0XxAHjrg.ply`` into
+    ``IfcSlab_Floor_150mm_THICK_R.C``. Every slab of a given thickness then
+    collapses onto one key. Measured on a real run: 1918 detection rows
+    became 1331 distinct keys, 111 slabs collided into a single entry, and
+    the benchmark reported 1.6% recall for a class the method had actually
+    detected 34 times.
+
+    Matching on a whitelist of extensions leaves anything else alone.
+    """
+    base = os.path.basename(str(path))
+    low = base.lower()
+    for ext in _MESH_EXT:
+        if low.endswith(ext):
+            return base[: -len(ext)]
+    return base
+
+
 def _match_key(gt_row: Dict[str, str]) -> List[str]:
     """Every string a method might plausibly use to name this element."""
     keys = []
@@ -330,7 +359,7 @@ def _match_key(gt_row: Dict[str, str]) -> List[str]:
             keys.append(str(gt_row[k]).strip())
     f = gt_row.get("file", "")
     if f:
-        stem = os.path.splitext(os.path.basename(f))[0]
+        stem = _stem(f)
         keys.append(stem)
         # Our filenames end in the GlobalId; a method that renamed the file
         # may still carry that suffix.
@@ -581,9 +610,165 @@ def benchmark(
     return BenchmarkResult(cats, per, overall, meta)
 
 
+DETECTABILITY_BINS: Sequence[Tuple[int, int]] = (
+    (1, 50), (50, 200), (200, 1000), (1000, 5000), (5000, 1 << 62),
+)
+
+
+def detectability_curve(
+    result: "BenchmarkResult",
+    bins: Sequence[Tuple[int, int]] = DETECTABILITY_BINS,
+) -> List[Dict[str, object]]:
+    """Recall as a function of how many points the element actually received.
+
+    A simulated scan is not a perfect observation. Occlusion, grazing
+    incidence and range make some elements land in the cloud as a handful of
+    points on one face -- not enough for any method to fit a surface to. When
+    a method declines those, it is *right* to decline, but a plain recall
+    figure records each one as a miss and quietly charges the method for the
+    scan plan's blind spots.
+
+    This table separates the two. If recall is flat across the bins, missed
+    elements are a property of the method. If it climbs steeply with point
+    count -- measured on a real run: 5.7% below 50 points rising to 68.8%
+    above 5000 -- then the low bins are mostly unobservable geometry and the
+    honest headline number comes from re-scoring with ``--min-points`` set
+    above the floor.
+
+    Reporting the curve rather than hard-coding a threshold is deliberate:
+    the right floor depends on the element size and the scan density, so it
+    is a judgement the user must make and state, not a constant this module
+    can pick for them.
+    """
+    per = result.per_element
+    rows: List[Dict[str, object]] = []
+    for lo, hi in bins:
+        b = [r for r in per
+             if isinstance(r.get("n_points"), (int, float))
+             and lo <= r["n_points"] < hi]
+        if not b:
+            continue
+        det = sum(1 for r in b if r["detected"])
+        rows.append({
+            "n_points_min": lo,
+            "n_points_max": "" if hi >= (1 << 61) else hi,
+            "n_elements": len(b),
+            "n_detected": det,
+            "recall": round(det / len(b), 4),
+        })
+    return rows
+
+
+def class_breakdown(
+    result: "BenchmarkResult", tol: Optional[Tolerances] = None
+) -> List[Dict[str, object]]:
+    """Per-IFC-class scores, one row per class.
+
+    An overall score hides which *kind* of element a method struggles with,
+    and that is usually the actionable finding. Measured on a real run:
+    columns showed 0.025 m of spurious shift on elements that had not moved,
+    beams showed 0.138 m -- a five-fold difference pointing straight at
+    elongated elements with ambiguous parallel neighbours. The headline
+    translation figure averaged the two into one uninformative number.
+
+    ``noise_on_undeviated_m`` is that diagnostic: the displacement reported
+    for elements whose true displacement is exactly zero. It needs no
+    tolerance to interpret -- the correct answer is 0, so whatever appears
+    is the method's own error floor for that class.
+    """
+    tol = tol or Tolerances()
+    by: Dict[str, List[Dict[str, object]]] = {}
+    for r in result.per_element:
+        by.setdefault(str(r.get("ifc_class") or "(unknown)"), []).append(r)
+
+    def mean(vals):
+        return float(np.mean(vals)) if len(vals) else None
+
+    rows: List[Dict[str, object]] = []
+    for cls, items in sorted(by.items()):
+        scannable = [r for r in items if r["scannable"]]
+        det = [r for r in scannable if r["detected"]]
+        tp = len(det)
+        fn = len(scannable) - tp
+        prec = tp / len(det) if det else 0.0   # within-class: no phantom rows
+        recall = tp / len(scannable) if scannable else 0.0
+
+        terr = [r["translation_error_m"] for r in det
+                if isinstance(r.get("translation_error_m"), float)]
+        ttru = [r["truth_translation_m"] for r in det
+                if isinstance(r.get("translation_error_m"), float)]
+        rerr = [r["rotation_error_deg"] for r in det
+                if isinstance(r.get("rotation_error_deg"), float)]
+        # The error floor: what it reports for elements that did not move.
+        still = [
+            math.sqrt((r["pred_dx"] or 0) ** 2 + (r["pred_dy"] or 0) ** 2
+                      + (r["pred_dz"] or 0) ** 2)
+            for r in det
+            if not r["truth_deviated"] and r.get("pred_dx") is not None
+        ]
+
+        def skill(err, truth):
+            if not err or not truth or np.mean(np.abs(truth)) <= 0:
+                return None
+            return round(1.0 - float(np.mean(err)) / float(np.mean(np.abs(truth))), 3)
+
+        rows.append({
+            "ifc_class": cls,
+            "n_elements": len(items),
+            "n_with_points": len(scannable),
+            "n_deviated": sum(1 for r in items if r["truth_deviated"]),
+            "n_detected": tp,
+            "precision": round(prec, 4),
+            "recall": round(recall, 4),
+            "detection_score": round(
+                100.0 * (2 * prec * recall / (prec + recall)) if (prec + recall) else 0.0, 1
+            ),
+            "translation_mae_m": mean(terr),
+            "translation_score": round(
+                100.0 * float(np.mean(_ramp(np.asarray(terr),
+                                            tol.translation_pass_m,
+                                            tol.translation_fail_m))), 1
+            ) if terr else None,
+            "translation_skill": skill(terr, ttru),
+            "noise_on_undeviated_m": mean(still),
+            "rotation_mae_deg": mean(rerr),
+            "mean_truth_shift_m": mean(ttru),
+        })
+    return rows
+
+
 # --------------------------------------------------------------------------
 # Point-level IoU
 # --------------------------------------------------------------------------
+
+def _quantise(xyz, tol_m, origin, dims):
+    """Map coordinates onto an integer voxel grid, packed into one int64.
+
+    Set intersection over 25 million points cannot be done with Python sets
+    of tuples -- that alone is several gigabytes before any comparison. A
+    mixed-radix pack into a single int64 turns the whole problem into a sort
+    and a searchsorted, which is both exact (no hashing collisions, unlike
+    multiplying by primes) and a few hundred megabytes.
+
+    Points outside the truth cloud's bounding box are returned as -1: they
+    cannot correspond to any labelled point, which is the right answer.
+    """
+    packed = np.empty(len(xyz), dtype=np.int64)
+    # Chunked: the intermediate integer grid is the same size as the cloud,
+    # and materialising it whole alongside the coordinates is what pushes a
+    # 25-million-point survey into swap.
+    step = 1 << 21
+    for a in range(0, len(xyz), step):
+        b = min(a + step, len(xyz))
+        q = np.floor((xyz[a:b] - origin) / tol_m + 0.5).astype(np.int64)
+        inside = np.all((q >= 0) & (q < dims), axis=1)
+        np.multiply(q[:, 0], dims[1], out=q[:, 0])
+        np.add(q[:, 0], q[:, 1], out=q[:, 0])
+        np.multiply(q[:, 0], dims[2], out=q[:, 0])
+        np.add(q[:, 0], q[:, 2], out=q[:, 0])
+        packed[a:b] = np.where(inside, q[:, 0], -1)
+    return packed
+
 
 def add_point_iou(
     result: BenchmarkResult,
@@ -591,48 +776,115 @@ def add_point_iou(
     detections: Sequence[DetectionRecord],
     id_field: str = "object_id",
     tol_m: float = 0.01,
+    points_root: Optional[str] = None,
 ) -> BenchmarkResult:
-    """Per-element IoU between the method's assigned points and the truth.
+    """Point-level agreement between the method's clouds and the truth labels.
 
-    The simulated cloud already labels every point with the element it came
-    from, so a method that outputs "the points I think belong to element X"
-    can be scored directly: intersection over union of the two point sets,
-    matched by coordinate.
+    The simulated cloud labels every point with the element it came from, so
+    a method that writes "the points I think belong to element X" can be
+    scored directly, without trusting its own pose estimate. Four numbers per
+    element, and they answer different questions:
+
+    ``point_recall``    of the points that truly belong to this element, what
+                        fraction did the method pick up? Low means it latched
+                        onto one face and ignored the rest.
+    ``point_precision`` of the points it claimed, what fraction really belong?
+                        This is *purity*.
+    ``point_ratio``     claimed / true count. Near 1 with low precision is the
+                        interesting failure: the method took about the right
+                        number of points, but the wrong ones.
+    ``point_contamination`` fraction of claimed points that carry a *different*
+                        element's label. Distinct from ``1 - precision``, which
+                        also counts points matching no label at all.
+
+    ``top_contaminant`` names the element that donated the most wrong points.
+    On elongated members surrounded by parallel faces this is usually the
+    neighbour whose surface was mistaken for the target, and it turns "the
+    pose estimate is noisy" into a specific, fixable association error.
+
+    ``points_root`` resolves relative ``points_file`` entries -- methods
+    commonly record a bare filename rather than a path.
     """
-    from .scanning import _read_ply  # local import: optional path
-
     truth_xyz, truth_id = _read_point_cloud(merged_cloud, id_field)
-    if truth_xyz is None:
+    if truth_xyz is None or truth_id is None:
         return result
-    # Round to a tolerance grid so float noise does not break set matching.
-    q = np.round(truth_xyz / tol_m).astype(np.int64)
-    truth_keys: Dict[int, set] = {}
-    for k, oid in zip(map(tuple, q), truth_id):
-        truth_keys.setdefault(int(oid), set()).add(k)
+
+    origin = truth_xyz.min(axis=0) - tol_m
+    dims = np.maximum(
+        np.floor((truth_xyz.max(axis=0) - origin) / tol_m + 0.5).astype(np.int64) + 2,
+        1,
+    )
+    tpack = _quantise(truth_xyz, tol_m, origin, dims)
+    # The coordinates are dead once packed, and on a full survey they are the
+    # single largest array in the process (600 MB at 25 million points).
+    # Holding them through the sort below is what turns a comfortable run
+    # into an out-of-memory kill.
+    del truth_xyz
+    truth_id = np.asarray(truth_id, dtype=np.int64)
+
+    # One occupied voxel may hold several points; collapse to unique voxels so
+    # a dense patch does not count more than a sparse one.
+    order = np.argsort(tpack, kind="stable")
+    tsorted = tpack[order]
+    tid_sorted = truth_id[order]
+    uniq_mask = np.empty(len(tsorted), dtype=bool)
+    uniq_mask[0] = True
+    np.not_equal(tsorted[1:], tsorted[:-1], out=uniq_mask[1:])
+    tvox = tsorted[uniq_mask]
+    tvox_id = tid_sorted[uniq_mask]
+    truth_count = dict(zip(*np.unique(tvox_id, return_counts=True)))
 
     by_elem = {d.element: d for d in detections}
     for rec in result.per_element:
         det = None
         for key in (str(rec.get("global_id", "")), str(rec.get("object_id", "")),
-                    os.path.splitext(os.path.basename(str(rec.get("file", ""))))[0]):
+                    _stem(str(rec.get("file", "")))):
             if key in by_elem:
                 det = by_elem[key]
                 break
-        if det is None or not det.points_file or not os.path.exists(det.points_file):
+        if det is None or not det.points_file:
             continue
-        pxyz, _ = _read_point_cloud(det.points_file, None)
+        pf = det.points_file
+        if not os.path.isabs(pf) and points_root:
+            pf = os.path.join(points_root, pf)
+        if not os.path.exists(pf):
+            continue
+        pxyz, _ = _read_point_cloud(pf, None)
         if pxyz is None or not len(pxyz):
             continue
-        pk = set(map(tuple, np.round(pxyz / tol_m).astype(np.int64)))
-        tk = truth_keys.get(int(rec.get("object_id") or -1), set())
-        if not tk and not pk:
+
+        ppack = np.unique(_quantise(pxyz, tol_m, origin, dims))
+        ppack = ppack[ppack >= 0]
+        oid = int(rec.get("object_id") or -1)
+        n_true = int(truth_count.get(oid, 0))
+        n_pred = int(len(ppack))
+        if not n_pred and not n_true:
             continue
-        inter = len(pk & tk)
-        union = len(pk | tk)
-        rec["point_iou"] = float(inter / union) if union else 0.0
-        rec["point_tp"] = inter
-        rec["point_fp"] = len(pk - tk)
-        rec["point_fn"] = len(tk - pk)
+
+        idx = np.searchsorted(tvox, ppack)
+        idx = np.clip(idx, 0, len(tvox) - 1)
+        hit = tvox[idx] == ppack
+        labels = np.where(hit, tvox_id[idx], -1)
+
+        tp = int(np.count_nonzero(labels == oid))
+        wrong = labels[(labels != oid) & (labels >= 0)]
+        union = n_true + n_pred - tp
+
+        rec["point_iou"] = float(tp / union) if union else 0.0
+        rec["point_recall"] = float(tp / n_true) if n_true else None
+        rec["point_precision"] = float(tp / n_pred) if n_pred else None
+        rec["point_ratio"] = float(n_pred / n_true) if n_true else None
+        rec["point_contamination"] = float(len(wrong) / n_pred) if n_pred else None
+        rec["point_truth_count"] = n_true
+        rec["point_pred_count"] = n_pred
+        rec["point_tp"] = tp
+        rec["point_fp"] = n_pred - tp
+        rec["point_fn"] = n_true - tp
+        if len(wrong):
+            vals, counts = np.unique(wrong, return_counts=True)
+            top = int(vals[int(np.argmax(counts))])
+            rec["top_contaminant_id"] = top
+            rec["top_contaminant_points"] = int(counts.max())
     return result
 
 
@@ -661,9 +913,19 @@ def _read_point_cloud(path: str, id_field: Optional[str]):
                   "int": "<i4", "uint": "<u4", "short": "<i2", "ushort": "<u2"}
         if fmt.startswith("binary_little"):
             dt = np.dtype([(p[-1], np_map[p[0]]) for p in props])
-            rec = np.frombuffer(fh.read(n * dt.itemsize), dtype=dt)
-            xyz = np.column_stack([rec["x"], rec["y"], rec["z"]]).astype(np.float64)
-            ids = rec[id_field].astype(np.int64) if id_field in names else None
+            # memmap, not read(): a merged survey is routinely 25 million
+            # points, and reading the body into a bytes object first costs a
+            # gigabyte that is immediately redundant with the array built from
+            # it. Mapping the file lets the OS page it and lets us pull out
+            # only the three or four columns we need.
+            rec = np.memmap(fh, dtype=dt, mode="r",
+                            offset=fh.tell(), shape=(n,))
+            xyz = np.empty((n, 3), dtype=np.float64)
+            for i, c in enumerate("xyz"):
+                xyz[:, i] = rec[c]
+            ids = (np.asarray(rec[id_field], dtype=np.int64)
+                   if id_field in names else None)
+            del rec
         else:
             rows = [ln.split() for ln in fh.read().decode().split("\n") if ln.strip()][:n]
             arr = np.array(rows, dtype=np.float64)
@@ -677,9 +939,15 @@ def _read_point_cloud(path: str, id_field: Optional[str]):
 # Report
 # --------------------------------------------------------------------------
 
-def write_report(result: BenchmarkResult, out_base: str, xlsx: bool = True) -> List[str]:
-    """Write ``<base>_scores.csv``, ``<base>_per_element.csv`` and, if
-    openpyxl is available, a multi-sheet ``<base>.xlsx``."""
+def write_report(
+    result: BenchmarkResult,
+    out_base: str,
+    xlsx: bool = True,
+    tol: Optional[Tolerances] = None,
+) -> List[str]:
+    """Write ``<base>_scores.csv``, ``<base>_by_class.csv``,
+    ``<base>_per_element.csv`` and, if openpyxl is available, a multi-sheet
+    ``<base>.xlsx``."""
     os.makedirs(os.path.dirname(os.path.abspath(out_base)) or ".", exist_ok=True)
     written = []
 
@@ -701,6 +969,26 @@ def write_report(result: BenchmarkResult, out_base: str, xlsx: bool = True) -> L
         for k, v in result.meta.items():
             wr.writerow([k, v])
     written.append(scores_path)
+
+    by_class = class_breakdown(result, tol)
+    class_path = out_base + "_by_class.csv"
+    if by_class:
+        with open(class_path, "w", newline="") as fh:
+            wr = csv.DictWriter(fh, fieldnames=list(by_class[0]))
+            wr.writeheader()
+            for row in by_class:
+                wr.writerow(row)
+        written.append(class_path)
+
+    curve = detectability_curve(result)
+    curve_path = out_base + "_detectability.csv"
+    if curve:
+        with open(curve_path, "w", newline="") as fh:
+            wr = csv.DictWriter(fh, fieldnames=list(curve[0]))
+            wr.writeheader()
+            for row in curve:
+                wr.writerow(row)
+        written.append(curve_path)
 
     per_path = out_base + "_per_element.csv"
     cols: List[str] = []
@@ -751,6 +1039,25 @@ def write_report(result: BenchmarkResult, out_base: str, xlsx: bool = True) -> L
         for col, width in zip("ABC", (24, 20, 16)):
             wd.column_dimensions[col].width = width
 
+        if by_class:
+            wc = wb.create_sheet("by_class")
+            wc.append(list(by_class[0]))
+            for cell in wc[1]:
+                cell.font = Font(bold=True)
+            for row in by_class:
+                wc.append(list(row.values()))
+            wc.freeze_panes = "B2"
+            wc.column_dimensions["A"].width = 26
+
+        if curve:
+            wv = wb.create_sheet("detectability")
+            wv.append(list(curve[0]))
+            for cell in wv[1]:
+                cell.font = Font(bold=True)
+            for row in curve:
+                wv.append(list(row.values()))
+            wv.column_dimensions["A"].width = 14
+
         wp = wb.create_sheet("per_element")
         wp.append(cols)
         for cell in wp[1]:
@@ -797,6 +1104,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--rotation-pass", type=float, default=0.10)
     p.add_argument("--rotation-fail", type=float, default=2.0)
     p.add_argument("--deviation-threshold", type=float, default=0.020)
+    p.add_argument("--points-root", default=None, metavar="DIR",
+                   help="directory that relative points_file entries are "
+                        "resolved against. Defaults to the directory holding "
+                        "the detections table. Only used with --merged-cloud.")
+    p.add_argument("--min-points", type=int, default=1, metavar="N",
+                   help="elements receiving fewer than N simulated points are "
+                        "excluded from the detection denominator. The default "
+                        "of 1 excludes only elements the scan never hit at all. "
+                        "Raise it when the detectability table shows recall "
+                        "climbing with point count -- that means the low bins "
+                        "are unobservable geometry, and counting them as misses "
+                        "scores the scan plan rather than the method. Requires "
+                        "--points-per-object.")
     p.add_argument("--no-xlsx", action="store_true")
     a = p.parse_args(argv)
 
@@ -812,14 +1132,64 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rotation_fail_deg=a.rotation_fail,
         deviation_threshold_m=a.deviation_threshold,
     )
-    res = benchmark(a.ground_truth, dets, a.points_per_object, tol)
+    if a.min_points > 1 and not a.points_per_object:
+        p.error("--min-points needs --points-per-object to know the counts")
+    res = benchmark(a.ground_truth, dets, a.points_per_object, tol,
+                    min_points_for_scoring=a.min_points)
     if a.merged_cloud:
-        res = add_point_iou(res, a.merged_cloud, dets)
-        res = benchmark(a.ground_truth, dets, a.points_per_object, tol)
+        root = a.points_root
+        if root is None:
+            root = os.path.dirname(os.path.abspath(a.detections))
+        res = add_point_iou(res, a.merged_cloud, dets, points_root=root)
 
     print(f"read {len(dets)} detection rows from {a.detections}")
     print(res.summary())
-    for f in write_report(res, a.output, xlsx=not a.no_xlsx):
+    rows = class_breakdown(res, tol)
+    if rows:
+        print()
+        print(f"{'by IFC class':<26}{'n':>5}{'det':>7}{'transl':>8}{'skill':>7}"
+              f"{'MAE m':>8}{'noise m':>9}")
+        for r in rows:
+            if not r["n_with_points"]:
+                continue
+            f_ = lambda v, w, p=2: (f"{v:{w}.{p}f}" if isinstance(v, float) else " " * (w - 1) + "-")
+            print(f"{r['ifc_class']:<26}{r['n_with_points']:>5}"
+                  f"{r['detection_score']:>7.1f}"
+                  f"{f_(r['translation_score'], 8, 1)}{f_(r['translation_skill'], 7)}"
+                  f"{f_(r['translation_mae_m'], 8, 3)}"
+                  f"{f_(r['noise_on_undeviated_m'], 9, 3)}")
+    pl = [r for r in res.per_element if isinstance(r.get("point_iou"), float)]
+    if pl:
+        print()
+        print(f"{'point labelling':<26}{'n':>5}{'IoU':>7}{'recall':>8}"
+              f"{'purity':>8}{'ratio':>8}{'contam':>8}")
+        groups: Dict[str, list] = {}
+        for r in pl:
+            groups.setdefault(str(r.get("ifc_class", "")), []).append(r)
+        for cls in sorted(groups) + ["ALL"]:
+            g = pl if cls == "ALL" else groups[cls]
+            m = lambda k: ([r[k] for r in g if isinstance(r.get(k), float)] or [None])
+            avg = lambda k: (sum(v for v in m(k)) / len(m(k))
+                             if m(k)[0] is not None else float("nan"))
+            print(f"{cls:<26}{len(g):>5}{avg('point_iou'):>7.2f}"
+                  f"{avg('point_recall'):>8.2f}{avg('point_precision'):>8.2f}"
+                  f"{avg('point_ratio'):>8.2f}{avg('point_contamination'):>8.2f}")
+
+    curve = detectability_curve(res)
+    if curve:
+        print()
+        print(f"{'points on element':<20}{'n':>7}{'detected':>10}{'recall':>9}")
+        for r in curve:
+            rng = f"{r['n_points_min']}-{r['n_points_max'] or '+'}"
+            print(f"{rng:<20}{r['n_elements']:>7}{r['n_detected']:>10}"
+                  f"{r['recall'] * 100:>8.1f}%")
+        if len(curve) > 1 and curve[-1]["recall"] > 2 * max(
+                curve[0]["recall"], 1e-9):
+            print("  recall rises steeply with point count: the sparse bins are "
+                  "likely\n  unobservable rather than missed. Consider "
+                  "re-scoring with --min-points.")
+
+    for f in write_report(res, a.output, xlsx=not a.no_xlsx, tol=tol):
         print("wrote", f)
     return 0
 

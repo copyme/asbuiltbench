@@ -148,6 +148,30 @@ Three files are written:
 - `my_method_per_element.csv` — truth vs. prediction for every element
 - `my_method.xlsx` — the same in three sheets (scores / detail / per element)
 
+### Per-class breakdown
+
+`<base>_by_class.csv` (and a `by_class` sheet in the xlsx) repeats the scores
+one row per IFC class, because an overall figure hides *which kind of element* a
+method struggles with — usually the actionable finding:
+
+```
+by IFC class                  n    det  transl  skill   MAE m  noise m
+IfcBeam                     137   90.4    25.6  -4.86   0.201    0.202
+IfcColumn                   536   83.5    90.6  +0.71   0.032    0.033
+```
+
+Same method, same run: excellent on columns, no skill at all on beams. The
+headline translation score averages the two into one uninformative number.
+
+`noise_m` is `noise_on_undeviated_m` — the displacement reported for elements
+whose true displacement is exactly **zero**. It needs no tolerance to interpret:
+the correct answer is 0, so whatever appears is that class's error floor. It is
+usually the fastest way to see which geometry a method cannot handle — long thin
+elements surrounded by parallel neighbours tend to show up here first.
+
+A class with `det` but no `transl` means the method reported presence for it but
+no pose.
+
 ### Skill: is the quantity being measured at all?
 
 Every continuous category also reports a **null baseline** — what an estimator
@@ -399,3 +423,106 @@ Part of `asbuiltbench`, whose first version was created by **Vaibhav Seth around
 **accelerated using Claude AI** under time and budget constraints; the scoring
 choices and their justifications are documented above and in `benchmark.py` so
 they can be argued with rather than assumed.
+
+## Imperfect observation: when a miss is not the method's fault
+
+A simulated scan is a real observation, with real blind spots. Occlusion,
+grazing incidence and range leave some elements in the cloud as a handful of
+points on a single face. No method can fit a surface to those, so declining
+them is the correct answer — but plain recall records each one as a miss and
+charges the method for the scan plan's gaps.
+
+`benchmark` therefore always writes `<base>_detectability.csv`: recall broken
+down by how many points the element actually received.
+
+```
+points on element         n  detected   recall
+1-50                    353        20     5.7%
+50-200                  257        35    13.6%
+200-1000                344       106    30.8%
+1000-5000               349       160    45.9%
+5000-+                  301       207    68.8%
+```
+
+Read it before reading the detection score.
+
+- **Flat across the bins** — misses are a property of the method. The headline
+  recall is the honest number.
+- **Rising steeply**, as above — the sparse bins are mostly unobservable
+  geometry. A twelve-fold swing from the lowest bin to the highest is about
+  observability, not about the method.
+
+Where it rises, re-score with a floor:
+
+```bash
+--points-per-object .../points_per_object.csv --min-points 200
+```
+
+Elements below the floor leave the detection denominator entirely, exactly as
+elements with zero points already do.
+
+**State the floor whenever you quote a score.** It is a judgement, not a
+constant: the right value depends on element size and scan density, and a
+method that looks poor at `--min-points 1` may look adequate at 500 without
+anything about it having changed. Two methods can only be compared at the same
+floor, on the same cloud. That is why nothing here picks a default above 1 —
+the number belongs in your write-up, not hidden in this module.
+
+One thing the floor does **not** excuse: a method claiming an element that the
+scan never hit. Those stay counted as false positives at every setting, since
+no amount of missing evidence can justify a positive.
+
+## The `element` key must match on the full filename stem, not up to the first dot
+
+IFC element names routinely contain dots — `IfcSlab_Floor_150mm_THICK_R.C._SLAB_...`
+is a real one from this dataset. Anything that strips a filename down to its
+"basename without extension" using the last dot in the *whole* string, rather
+than a known extension, truncates that name after `R.C` and collapses every
+slab of that thickness onto one key. Measured on a real run: 1918 detection
+rows collapsed to 1331 distinct keys, 111 slabs merged into a single entry,
+and the benchmark reported 1.6% slab recall for a method that had actually
+detected 34 of 165. The fix, `_stem()` in `benchmark.py`, matches against a
+whitelist of mesh/point-cloud extensions and leaves everything else alone.
+If you write your own key-matching code around this schema, do the same —
+do not call `splitext` on an IFC-derived filename.
+
+## Point-level agreement: is the *label* still right, not just the pose?
+
+A method can report a plausible-looking displacement while having picked up
+points from the wrong surface — a neighbouring slab, a parallel beam. The
+translation and rotation scores above are blind to this, because they only
+compare the reported pose to the truth pose; they never look at which points
+the method actually used. `--merged-cloud` and `--points-root` unlock a
+second, independent check, driven by the fact that the simulated cloud
+already labels every point with the element it truly came from.
+
+```bash
+asbuiltbench benchmark ground_truth.csv detections.csv \
+    --points-per-object points_per_object.csv \
+    --merged-cloud ifc_scan_merged.ply \
+    --points-root results/ \
+    -o report
+```
+
+`--points-root` resolves a relative `points_file` entry, since methods
+commonly write a bare filename rather than a path. Five numbers appear per
+element (`_per_element.csv`, and a per-class summary on stdout):
+
+| column | meaning |
+|---|---|
+| `point_recall` | of the points that truly belong here, how many did the method keep? |
+| `point_precision` | of the points the method kept, how many truly belong here? (purity) |
+| `point_ratio` | claimed count ÷ true count |
+| `point_contamination` | fraction of claimed points carrying a *different* element's true label |
+| `top_contaminant_id` | which other element donated the most wrong points |
+
+`point_ratio` near 1 together with low `point_precision` is the diagnostic
+worth looking for: the method picked up roughly the right *number* of points,
+but the wrong ones — a sign that it followed a neighbouring surface rather
+than the target. `top_contaminant_id` then names that neighbour directly,
+which turns "the pose estimate is noisy" into a specific, checkable
+association error instead of a shrug.
+
+**This computation is O(scan size)** and reads the whole labelled cloud into
+memory once as a packed integer grid — expect it to be the slowest step in a
+benchmark run, and to need real memory on a multi-million-point scan.
