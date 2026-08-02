@@ -4,11 +4,10 @@ Turn an IFC building model into simulated laser-scan point clouds where **every
 point is labelled with the element it came from**, then score a detection method
 against them. Built on [HELIOS++](https://github.com/3dgeo-heidelberg/helios).
 
-Real scans carry no such labels — someone has to annotate them by hand, and for
-a 2000-element building nobody does. Here the label is free and exact: each IFC
-element becomes its own scene part, and the simulator records that part's id on
-every return. That makes it possible to build a benchmark where the answer is
-known by construction rather than by annotation.
+Real scans carry no such labels, and for a 2000-element building nobody is going
+to annotate them by hand. Here each IFC element becomes its own scene part and
+the simulator records that part's id on every return — so the benchmark's answer
+is known by construction rather than by annotation.
 
 ## What it does
 
