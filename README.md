@@ -55,8 +55,16 @@ HELIOS++ comes from conda-forge — it is not on PyPI:
 conda create -n helios python=3.12
 conda activate helios
 conda install -c conda-forge helios          # or: mamba install -c conda-forge helios
-python -m pip install -r requirements.txt    # ifcopenshell, numpy, scipy, ...
+python -m pip install -e ~/Claude/Projects/autohelios   # this package + deps
+python -m pip install openpyxl                         # optional: .xlsx reports
 ```
+
+Installing with `-e` puts `asbuiltbench` on the path from any directory, which
+matters because the benchmark is usually run from the *detection method's*
+working directory, not from here. Without it, `python -m asbuiltbench` only
+works when the parent of the package directory happens to be on `sys.path`;
+`PYTHONPATH=~/Claude/Projects/autohelios python -m asbuiltbench ...` is the
+one-off equivalent.
 
 Check it worked:
 
@@ -478,6 +486,12 @@ Six categories, each **0–100**, plus a weighted overall:
 | `rotation` | error against the true tilt/spin |
 | `dimension` | error against the true section change |
 | `deviation_flagging` | did it flag the *right* elements as out of tolerance |
+
+Each continuous category also reports **skill** against a null baseline that
+predicts zero deviation everywhere: `+1` perfect, `0` no better than saying
+nothing, negative worse. A category at or below zero skill is flagged `NO SKILL`,
+because a tolerance-ramp score alone flatters noise — most elements are not
+deviated, so "everything is where it should be" is a strong baseline.
 
 Continuous quantities are scored on a tolerance ramp — full marks at or below
 `--translation-pass`, zero at or above `--translation-fail`, linear between —

@@ -148,6 +148,36 @@ Three files are written:
 - `my_method_per_element.csv` — truth vs. prediction for every element
 - `my_method.xlsx` — the same in three sheets (scores / detail / per element)
 
+### Skill: is the quantity being measured at all?
+
+Every continuous category also reports a **null baseline** — what an estimator
+with no skill scores by predicting zero deviation everywhere — and the `skill`
+derived from it:
+
+```
+skill = 1 - (method error / baseline error)
+```
+
+`+1` is perfect, `0` is no better than saying nothing, **negative means worse
+than saying nothing**. When skill is at or below zero the category is flagged
+`NO SKILL` and the reason is printed:
+
+```
+translation  64.6  314  mae_m=0.1185, ..., skill=-0.45
+                        ! NO SKILL: predicting zero would give 0.08157 m error,
+                          this method gives 0.1185 m. The score is not evidence
+                          the quantity is being measured.
+```
+
+This exists because a tolerance-ramp score alone is misleading. The run above
+posted a translation score of 64.6 — respectable-looking — while being 45%
+*worse* than a method that simply reported every element as undeviated. Most
+elements are not deviated, so predicting zero is a strong baseline, and any
+score that does not compare against it flatters noise.
+
+Read the score and the skill together: **a good score with negative skill means
+the dataset was easy, not that the method works.**
+
 ### Reading the result
 
 **`elements_with_points: 56` of 60** — four elements received no simulated

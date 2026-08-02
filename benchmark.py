@@ -310,7 +310,11 @@ class BenchmarkResult:
         for c in self.categories:
             s = f"{c.score:7.1f}" if c.applicable else "    n/a"
             det = ", ".join(f"{k}={v:.4g}" for k, v in list(c.detail.items())[:4])
+            if "skill" in c.detail:
+                det += f", skill={c.detail['skill']:+.2f}"
             lines.append(f"{c.name:<{w}}  {s}  {c.n:>6}  {det}")
+            if c.note.startswith("NO SKILL"):
+                lines.append(f"{'':<{w}}  {'':>7}  {'':>6}  ! {c.note}")
         if self.overall is not None:
             lines.append(f"{'OVERALL':<{w}}  {self.overall:7.1f}")
         for k, v in self.meta.items():
@@ -457,7 +461,7 @@ def benchmark(
         ))
 
     # 3-5. Continuous quantities ------------------------------------------
-    def continuous(name, key, tp_, tf_, unit):
+    def continuous(name, key, tp_, tf_, unit, truth_key=None):
         # Restricted to scannable elements, like the detection category:
         # an element the scan never hit gives the method nothing to
         # estimate from, so scoring its pose measures the scan plan.
@@ -469,21 +473,57 @@ def benchmark(
             return CategoryScore(name, None, 0, {},
                                  note="method did not report this quantity")
         e = np.asarray(vals)
-        return CategoryScore(
-            name, 100.0 * float(np.mean(_ramp(e, tp_, tf_))), len(e),
-            {f"mae_{unit}": float(e.mean()),
-             f"rmse_{unit}": float(np.sqrt((e ** 2).mean())),
-             f"p95_{unit}": float(np.percentile(e, 95)),
-             f"max_{unit}": float(e.max()),
-             "tol_pass": tp_, "tol_fail": tf_},
-        )
+        score = 100.0 * float(np.mean(_ramp(e, tp_, tf_)))
+        detail = {
+            f"mae_{unit}": float(e.mean()),
+            f"rmse_{unit}": float(np.sqrt((e ** 2).mean())),
+            f"p95_{unit}": float(np.percentile(e, 95)),
+            f"max_{unit}": float(e.max()),
+            "tol_pass": tp_, "tol_fail": tf_,
+        }
+        note = ""
+
+        # Null baseline: what an estimator with no skill would score, by
+        # predicting zero deviation everywhere. Its error on each element is
+        # simply the true magnitude. Without this a method can post a
+        # respectable-looking score while being *worse than saying nothing* --
+        # measured on a real run, translation scored 64.6 with a mean error of
+        # 0.120 m against a zero-baseline error of 0.081 m. The score alone
+        # hid that completely.
+        if truth_key:
+            base_vals = [
+                r[truth_key] for r in per
+                if r["scannable"] and r["detected"]
+                and isinstance(r.get(key), float)
+                and isinstance(r.get(truth_key), float)
+            ]
+            if base_vals:
+                b = np.abs(np.asarray(base_vals))
+                base_score = 100.0 * float(np.mean(_ramp(b, tp_, tf_)))
+                detail[f"baseline_mae_{unit}"] = float(b.mean())
+                detail["baseline_score"] = round(base_score, 1)
+                # Skill: fraction of the baseline's error removed. 1 = perfect,
+                # 0 = no better than predicting zero, negative = worse.
+                skill = 1.0 - (e.mean() / b.mean()) if b.mean() > 0 else 0.0
+                detail["skill"] = round(float(skill), 3)
+                if skill <= 0:
+                    note = (
+                        f"NO SKILL: predicting zero would give "
+                        f"{b.mean():.4g} {unit} error, this method gives "
+                        f"{e.mean():.4g} {unit}. The score is not evidence "
+                        f"the quantity is being measured."
+                    )
+        return CategoryScore(name, score, len(e), detail, note=note)
 
     cats.append(continuous("translation", "translation_error_m",
-                           tol.translation_pass_m, tol.translation_fail_m, "m"))
+                           tol.translation_pass_m, tol.translation_fail_m, "m",
+                           truth_key="truth_translation_m"))
     cats.append(continuous("rotation", "rotation_error_deg",
-                           tol.rotation_pass_deg, tol.rotation_fail_deg, "deg"))
+                           tol.rotation_pass_deg, tol.rotation_fail_deg, "deg",
+                           truth_key="truth_rotation_deg"))
     cats.append(continuous("dimension", "thickness_error_mm",
-                           tol.thickness_pass_mm, tol.thickness_fail_mm, "mm"))
+                           tol.thickness_pass_mm, tol.thickness_fail_mm, "mm",
+                           truth_key="truth_thickness_mm"))
 
     # 6. Deviation flagging ------------------------------------------------
     # Did the method identify *which* elements are out of tolerance? This is
