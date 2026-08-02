@@ -1,0 +1,10 @@
+# Tested against 2.x. Two NumPy 2 changes bite this code specifically:
+# repr(np.float64(0.0)) == "np.float64(0.0)" (breaks naive ASCII writers),
+# and the 2-D cross product removed in 2.3. Both are handled.
+numpy>=1.24
+scipy>=1.10
+pandas>=2.0
+yattag>=1.15
+# IFC extraction (ifc_to_ply). 0.8+ is required: the polyhedral
+# `triangulation-type` setting does not exist before it.
+ifcopenshell>=0.8

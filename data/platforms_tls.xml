@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Static TLS platforms for asbuiltbench.
+
+    This file exists so the package does not depend on HELIOS++'s own
+    data/platforms.xml. A conda install (`conda install -c conda-forge
+    helios`) ships the executable but not the sample asset tree, and the
+    only platform a terrestrial survey needs is a tripod - which is four
+    lines of XML.
+
+    ====================================================================
+    WHY NOT data/platforms.xml#tripod
+    ====================================================================
+    HELIOS++'s stock `tripod` mounts the scanner at z = 1.5 m
+    ("Per default, it is mounted at a height of 1.5 m" - HELIOS++ wiki,
+    Platforms). That height is *added* to the leg's platformSettings z.
+    So a leg written with z="1.5", meaning "scanner at 1.5 m", would put
+    the mirror at 3.0 m against the stock tripod - a silent factor-two
+    error in scanner height, which for indoor scanning is the difference
+    between eye level and the ceiling.
+
+    `tripod` below therefore mounts at z = 0, so the leg's z IS the
+    height of the scanner's optical centre, exactly as
+    asbuiltbench.scanning documents it. `tripod_1m5` reproduces
+    the stock behaviour if you want leg z to mean the tripod foot.
+-->
+<document>
+
+    <!-- Scanner origin coincides with the platform position: the leg's
+         z is the mirror height. This is the default used by ScanCampaign. -->
+    <platform id="tripod" name="TLS Tripod (scanner at leg z)" type="static" drag="0">
+        <scannerMount x="0" y="0" z="0" />
+    </platform>
+
+    <!-- Stock HELIOS++ behaviour: leg z is the tripod foot, scanner sits
+         1.5 m above it. -->
+    <platform id="tripod_1m5" name="TLS Tripod (1.5 m above leg z)" type="static" drag="0">
+        <scannerMount x="0" y="0" z="1.5" />
+    </platform>
+
+</document>

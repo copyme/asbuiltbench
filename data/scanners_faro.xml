@@ -1,0 +1,156 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    HELIOS++ scanner profile: FARO Focus S 350
+
+    Copy or symlink this file into your HELIOS++ install as
+    data/scanners_faro.xml, then reference it from a survey with
+
+        scanner="data/scanners_faro.xml#faro_focus_s350"
+
+    ====================================================================
+    SOURCE OF FIGURES
+    ====================================================================
+    Every number in the "FROM DATASHEET" block below is taken verbatim
+    from the official FARO tech sheet:
+
+        "FARO(R) Focus Laser Scanner - The Most Compact Lightweight and
+         Intuitive Laser Scanner Product Line",
+        FocusS Series (S 350 | S 150 | S 70) / FocusM Series,
+        (C) 2017 FARO Technologies, doc. SFDC_04MKT_476,
+        revised 2017-07-21.
+
+    Values marked DERIVED are computed from datasheet figures; the
+    computation is given. Values marked ASSUMED are *not* published by
+    FARO and are HELIOS++ defaults or engineering estimates - treat them
+    as the tuning knobs of this profile.
+
+    ====================================================================
+    FROM DATASHEET (FocusS 350)
+    ====================================================================
+      Range (90% / 10% / 2% reflectivity)  0.6-350 m / 0.6-150 m / 0.6-50 m
+      Ambiguity interval                   614 m at 122-488 kpts/s
+                                           307 m at 976 kpts/s
+      Ranging noise @10 m (90/10/2%)       0.3 / 0.4 / 1.3 mm
+      Ranging noise @25 m (90/10/2%)       0.3 / 0.5 / 2.0 mm
+      Ranging error (systematic)           +/- 1 mm
+      Measurement speed                    122000 / 244000 / 488000 / 976000 pts/s
+      Angular accuracy                     19 arcsec (vertical and horizontal)
+      3D position accuracy                 2 mm @10 m, 3.5 mm @25 m
+      Field of view (vertical/horizontal)  300 deg / 360 deg
+      Step size (vertical/horizontal)      0.009 deg (40960 3D-pixel on 360 deg)
+      Max. vertical scan speed             97 Hz
+      Laser class                          1
+      Wavelength                           1550 nm
+      Beam divergence                      0.3 mrad (1/e)
+      Beam diameter at exit                2.12 mm (1/e)
+      Weight / size                        4.2 kg / 230 x 183 x 103 mm
+
+    ====================================================================
+    MAPPING NOTES - read these before trusting the simulation
+    ====================================================================
+
+    1. beamDivergence_rad = 4.2426e-4, NOT 3.0e-4.
+       HELIOS++ expects the 1/e^2 FULL angle. FARO publishes 0.3 mrad at
+       the 1/e points. The wiki's conversion is
+           theta_1/e^2 = sqrt(2) * theta_1/e = 1.41421 * 0.3 mrad
+                       = 0.42426 mrad = 4.2426e-4 rad.
+       Entering 3.0e-4 directly (which also happens to be the HELIOS++
+       default, so the mistake is invisible) understates the footprint
+       area by ~50% and makes edge/mixed-pixel behaviour too optimistic.
+
+    2. maxNOR = "1" is deliberate and is the single most important
+       modelling decision in this file.
+       The Focus is a *phase-shift* (amplitude-modulated continuous wave)
+       scanner, not a pulsed time-of-flight scanner. It cannot resolve
+       multiple returns from one beam: when the footprint straddles an
+       edge it reports ONE range, somewhere between the two surfaces -
+       the familiar "mixed pixel" / edge artefact. HELIOS++ models a
+       pulsed system and will happily emit 2-3 discrete returns per beam
+       unless constrained. Leaving maxNOR unset (default 0 = unlimited)
+       produces a cloud with clean multi-return edge geometry that a real
+       Focus physically cannot produce.
+
+    3. pulseLength_ns = 4 is ASSUMED (HELIOS++ default) and is
+       meaningless for this instrument for the same reason: a phase-shift
+       scanner has no pulse. It only affects full-waveform binning, which
+       you should not be reading from this profile. If you need
+       physically meaningful waveforms, use a pulsed scanner.
+
+    4. scanAngleMax_deg = 150 is the HALF-angle of the 300 deg vertical
+       field of view. Pair it with a survey leg that uses
+       verticalAngleMin_deg="-60" verticalAngleMax_deg="90" and a full
+       headRotateStart/Stop 0..360 sweep. Do NOT set the vertical range
+       to the full +/-150: with the head turning a full 360 deg, each
+       half of the mirror's sweep would cover the same part of the room
+       twice, roughly doubling the point count and inventing a
+       registration-quality signal that isn't there.
+
+    5. rangeMin_m = 0.6 / rangeMax_m = 350 are the 90% reflectivity
+       figures. HELIOS++ has no per-target reflectivity range model, so
+       350 m is optimistic for dark surfaces (datasheet: 50 m at 2%).
+       For indoor BIM work this never binds. For outdoor legs, prefer
+       constraining the useful range in your scan planning (Noichl et
+       al. use [1.5, 50] m) rather than relying on this value.
+
+    6. accuracy_m = 0.001 is the systematic ranging error (+/-1 mm).
+       HELIOS++ applies it as a Gaussian range error. The datasheet's
+       *ranging noise* is smaller (0.3 mm at 10 m on white), so this is
+       the conservative of the two figures and the more honest one to
+       use for a whole-scan error budget. Angular error (19 arcsec)
+       has no HELIOS++ equivalent and is NOT modelled - at 25 m it is
+       ~2.3 mm lateral, comparable to the range error, so real Focus
+       clouds are slightly noisier laterally than this simulation.
+
+    7. headRotatePerSecMax_deg = 30 is DERIVED, not published.
+       The tightest constraint FARO gives is 97 Hz vertical scan speed;
+       the coarsest standard resolution setting is 1/32 (0.28125 deg
+       horizontal step). horizontalResolution = headRotatePerSec /
+       scanFreq, so headRotatePerSec <= 0.28125 * 97 = 27.3 deg/s.
+       Rounded up to 30. If HELIOS++ rejects a fast survey leg with a
+       head-rotation error, this is the number to revisit.
+
+    8. beamOrigin is (0,0,0): the leg's platformSettings z is taken to BE
+       the height of the mirror centre, not the tripod foot. A Focus on a
+       standard survey tripod sits at roughly 1.5 m; scan positions
+       should be given at that height directly.
+
+    9. averagePower_w, opticalEfficiency and atmosphericVisibility_km are
+       ASSUMED (HELIOS++ defaults). FARO publishes no optical power for a
+       class-1 laser. Simulated intensity from this profile is therefore
+       *relative*, not radiometrically calibrated - fine for geometry and
+       for ground-truth labelling, not for intensity-based classification.
+-->
+<document>
+
+    <!-- ##### BEGIN FARO Focus S 350 ##### -->
+    <!-- Detector:  accuracy_m rangeMin_m rangeMax_m maxNOR
+         Emitter:   beamDivergence_rad wavelength_nm pulseFreqs_Hz pulseLength_ns
+         Deflector: optics scanAngleMax_deg scanAngle* scanFreq* headRotatePerSecMax_deg
+         (XML forbids comments inside an attribute list, hence the grouping here.) -->
+    <scanner    id                          = "faro_focus_s350"
+                name                        = "FARO Focus S 350"
+
+                accuracy_m                  = "0.001"
+                rangeMin_m                  = "0.6"
+                rangeMax_m                  = "350"
+                maxNOR                      = "1"
+
+                beamDivergence_rad          = "0.00042426"
+                wavelength_nm               = "1550"
+                pulseFreqs_Hz               = "122000,244000,488000,976000"
+                pulseLength_ns              = "4"
+
+                optics                      = "rotating"
+                scanAngleMax_deg            = "150"
+                scanAngleEffectiveMax_deg   = "150"
+                scanFreqMin_Hz              = "1"
+                scanFreqMax_Hz              = "97"
+                headRotatePerSecMax_deg     = "30">
+
+        <FWFSettings beamSampleQuality="3"/>
+        <beamOrigin x="0" y="0" z="0"/>
+        <headRotateAxis x="0" y="0" z="1"/>
+    </scanner>
+    <!-- ##### END FARO Focus S 350 ##### -->
+
+</document>
