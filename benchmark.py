@@ -304,6 +304,10 @@ class BenchmarkResult:
     per_element: List[Dict[str, object]]
     overall: Optional[float]
     meta: Dict[str, object] = field(default_factory=dict)
+    # Kept so a category added after scoring (point labelling, see add_point_iou) can be folded
+    # into the overall with the same weights and tolerances.
+    weights: Optional[Dict[str, float]] = None
+    tol: Optional["Tolerances"] = None
 
     def summary(self) -> str:
         w = max(len(c.name) for c in self.categories)
@@ -368,6 +372,30 @@ def _match_key(gt_row: Dict[str, str]) -> List[str]:
     return keys
 
 
+DEFAULT_WEIGHTS: Dict[str, float] = {
+    "detection": 2.0, "point_labelling": 1.0, "translation": 2.0,
+    "rotation": 1.0, "dimension": 1.0, "deviation_flagging": 2.0,
+}
+
+
+def _overall(cats: Sequence["CategoryScore"], weights: Dict[str, float]) -> Optional[float]:
+    live = [(c, weights.get(c.name, 1.0)) for c in cats if c.applicable]
+    return sum(c.score * w for c, w in live) / sum(w for _, w in live) if live else None
+
+
+def _point_labelling_category(per: Sequence[Dict[str, object]], tol: "Tolerances") -> "CategoryScore":
+    ious = [r["point_iou"] for r in per if isinstance(r.get("point_iou"), float)]
+    if not ious:
+        return CategoryScore("point_labelling", None, 0, {},
+                             note="no per-element point files supplied")
+    arr = np.asarray(ious)
+    s = float(np.mean(_ramp(1.0 - arr, 1.0 - tol.iou_pass, 1.0 - tol.iou_fail)))
+    return CategoryScore(
+        "point_labelling", 100.0 * s, len(ious),
+        {"mean_iou": float(arr.mean()), "median_iou": float(np.median(arr))},
+    )
+
+
 def benchmark(
     ground_truth_csv: str,
     detections: Sequence[DetectionRecord],
@@ -422,6 +450,7 @@ def benchmark(
         rec: Dict[str, object] = {
             "global_id": row.get("global_id", ""),
             "object_id": row.get("object_id", ""),
+            "master_id": row.get("master_id", ""),
             "ifc_class": row.get("ifc_class", ""),
             "file": row.get("file", ""),
             "n_points": n_points if n_points is not None else "",
@@ -475,19 +504,9 @@ def benchmark(
     ))
 
     # 2. Point labelling ---------------------------------------------------
-    ious = [r["point_iou"] for r in per if isinstance(r.get("point_iou"), float)]
-    if ious:
-        arr = np.asarray(ious)
-        s = float(np.mean(_ramp(1.0 - arr, 1.0 - tol.iou_pass, 1.0 - tol.iou_fail)))
-        cats.append(CategoryScore(
-            "point_labelling", 100.0 * s, len(ious),
-            {"mean_iou": float(arr.mean()), "median_iou": float(np.median(arr))},
-        ))
-    else:
-        cats.append(CategoryScore(
-            "point_labelling", None, 0, {},
-            note="no per-element point files supplied",
-        ))
+    # Only applicable once add_point_iou() has filled per-element IoUs; it then recomputes this
+    # category and the overall (FIX: they used to stay n/a / exclude it).
+    cats.append(_point_labelling_category(per, tol))
 
     # 3-5. Continuous quantities ------------------------------------------
     def continuous(name, key, tp_, tf_, unit, truth_key=None):
@@ -589,14 +608,8 @@ def benchmark(
         cats.append(CategoryScore("deviation_flagging", None, 0, {},
                                   note="needs reported translations"))
 
-    weights = weights or {
-        "detection": 2.0, "point_labelling": 1.0, "translation": 2.0,
-        "rotation": 1.0, "dimension": 1.0, "deviation_flagging": 2.0,
-    }
-    live = [(c, weights.get(c.name, 1.0)) for c in cats if c.applicable]
-    overall = (
-        sum(c.score * w for c, w in live) / sum(w for _, w in live) if live else None
-    )
+    weights = weights or dict(DEFAULT_WEIGHTS)
+    overall = _overall(cats, weights)
 
     runtimes = [r["runtime_s"] for r in per if isinstance(r.get("runtime_s"), float)]
     meta = {
@@ -607,7 +620,7 @@ def benchmark(
         "truth_deviated_elements": sum(1 for r in per if r["truth_deviated"]),
         "total_runtime_s": round(float(np.sum(runtimes)), 3) if runtimes else "",
     }
-    return BenchmarkResult(cats, per, overall, meta)
+    return BenchmarkResult(cats, per, overall, meta, weights=weights, tol=tol)
 
 
 DETECTABILITY_BINS: Sequence[Tuple[int, int]] = (
@@ -777,6 +790,7 @@ def add_point_iou(
     id_field: str = "object_id",
     tol_m: float = 0.01,
     points_root: Optional[str] = None,
+    cloud_ids: str = "master",
 ) -> BenchmarkResult:
     """Point-level agreement between the method's clouds and the truth labels.
 
@@ -855,7 +869,17 @@ def add_point_iou(
 
         ppack = np.unique(_quantise(pxyz, tol_m, origin, dims))
         ppack = ppack[ppack >= 0]
-        oid = int(rec.get("object_id") or -1)
+        # FIX: the merged cloud's object_id property holds the MASTER id by default (scan
+        # --id-field master), while ground_truth.csv's object_id is the scene-local PART id. Those
+        # differ as soon as a scene is a scheduled epoch, and then every element was scored
+        # against another element's points. Use the id the cloud was written with.
+        raw_id = rec.get("master_id") if cloud_ids == "master" else rec.get("object_id")
+        if raw_id in (None, ""):
+            raw_id = rec.get("object_id")
+        try:
+            oid = int(raw_id)
+        except (TypeError, ValueError):
+            oid = -1
         n_true = int(truth_count.get(oid, 0))
         n_pred = int(len(ppack))
         if not n_pred and not n_true:
@@ -885,6 +909,12 @@ def add_point_iou(
             top = int(vals[int(np.argmax(counts))])
             rec["top_contaminant_id"] = top
             rec["top_contaminant_points"] = int(counts.max())
+    # FIX: the point_labelling category (and so the overall) was computed in benchmark(), before
+    # any IoU existed, and was never updated -- it always read n/a. Recompute both here.
+    tol = result.tol or Tolerances()
+    cat = _point_labelling_category(result.per_element, tol)
+    result.categories = [cat if c.name == "point_labelling" else c for c in result.categories]
+    result.overall = _overall(result.categories, result.weights or DEFAULT_WEIGHTS)
     return result
 
 
@@ -1117,6 +1147,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "are unobservable geometry, and counting them as misses "
                         "scores the scan plan rather than the method. Requires "
                         "--points-per-object.")
+    p.add_argument("--cloud-ids", choices=["master", "part"], default="master",
+                   help="which id the merged cloud's object_id property holds; must "
+                        "match the scan step's --id-field (default master)")
     p.add_argument("--no-xlsx", action="store_true")
     a = p.parse_args(argv)
 
@@ -1140,7 +1173,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         root = a.points_root
         if root is None:
             root = os.path.dirname(os.path.abspath(a.detections))
-        res = add_point_iou(res, a.merged_cloud, dets, points_root=root)
+        res = add_point_iou(res, a.merged_cloud, dets, points_root=root,
+                            cloud_ids=a.cloud_ids)
 
     print(f"read {len(dets)} detection rows from {a.detections}")
     print(res.summary())
