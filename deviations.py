@@ -627,6 +627,9 @@ def write_ground_truth_table(
         "scale_thickness", "scale_width", "scale_length",
         "translation_mm", "tilt_deg", "max_vertex_shift_mm",
         "thickness_change_mm", "rule",
+        # The point dx/dy/dz is measured at (rotation pivot). Needed to compare a method's
+        # displacement at the same point; 0,0,0 on unmodified rows.
+        "pivot_x", "pivot_y", "pivot_z",
     ]
     with open(links) as fh, open(out_path, "w", newline="") as out:
         rd = csv.DictReader(fh)

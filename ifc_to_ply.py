@@ -132,6 +132,18 @@ def _slug(text: str, max_len: int = 60) -> str:
 # PLY writing
 # --------------------------------------------------------------------------
 
+def _ascii_comment(text: str) -> str:
+    """A PLY header is ASCII by specification, but IFC names are not: the Valencia pilot
+    has Spanish names ("Losa maciza", accented letters), and the header's .encode("ascii")
+    raised UnicodeEncodeError on the first such element, aborting the whole extraction.
+    Transliterate (a with accent -> a), drop anything left over, and keep it on one line,
+    since a newline would end the comment and corrupt the header. The full name is still
+    in elements.csv, which is UTF-8."""
+    import unicodedata
+    t = unicodedata.normalize("NFKD", str(text)).encode("ascii", "ignore").decode("ascii")
+    return " ".join(t.split())
+
+
 def write_ply(
     path: str,
     vertices: np.ndarray,
@@ -152,7 +164,7 @@ def write_ply(
     header = ["ply"]
     header.append("format binary_little_endian 1.0" if binary else "format ascii 1.0")
     for c in comments:
-        header.append(f"comment {c}")
+        header.append(f"comment {_ascii_comment(c)}")
     header.append(f"element vertex {len(vertices)}")
     header += ["property double x", "property double y", "property double z"]
     header.append(f"element face {len(faces)}")

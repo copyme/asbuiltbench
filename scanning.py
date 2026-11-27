@@ -41,10 +41,18 @@ Mesh format
 -----------
 HELIOS++ reads Wavefront OBJ only -- its ``objloader`` is the sole mesh
 loader. :func:`ply_to_obj` converts the polygonal PLY written by
-:mod:`ifc_to_ply` while **preserving n-gon faces**, because OBJ supports
-them natively. It is the single conversion point in the package;
-``pipeline._convert_to_obj`` delegates to it, having previously gone via
-open3d's triangle mesh and silently undone the polygonal extraction.
+:mod:`ifc_to_ply`. It is the single conversion point in the package;
+``pipeline._convert_to_obj`` delegates to it.
+
+Faces with more than four vertices are **triangulated** on the way into
+the simulator (:func:`triangulate_faces`), respecting the zero-width
+bridges that :mod:`ifc_to_ply` uses to encode holes. HELIOS++
+handles triangles and quads, but not larger polygons: on the Valencia
+model the n-gon faces (slab tops and bottoms with openings, walls with
+openings) were mostly not hit by the rays, so elements embedded in those
+slabs received points that a real scanner could never record. Triangles
+and quads are written unchanged, and the PLY files themselves stay
+polygonal; only the OBJ given to HELIOS++ is triangulated.
 """
 from __future__ import annotations
 
@@ -68,6 +76,7 @@ __all__ = [
     "read_mesh",
     "ply_to_obj",
     "write_obj",
+    "triangulate_faces",
     "prepare_sceneparts",
     "validate_sceneparts",
     "Footprint",
@@ -169,17 +178,120 @@ def read_mesh(path: str) -> Tuple[np.ndarray, List[List[int]]]:
     raise ValueError(f"unsupported mesh format {ext!r} for {path}")
 
 
+def _face_frame(P: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """In-plane axes (u, v) of a polygon from its Newell normal."""
+    n = np.zeros(3)
+    for i in range(len(P)):
+        a, b = P[i], P[(i + 1) % len(P)]
+        n += np.array([(a[1] - b[1]) * (a[2] + b[2]),
+                       (a[2] - b[2]) * (a[0] + b[0]),
+                       (a[0] - b[0]) * (a[1] + b[1])])
+    ln = np.linalg.norm(n)
+    if ln < 1e-15:
+        return np.array([1.0, 0, 0]), np.array([0, 1.0, 0])
+    n /= ln
+    ref = np.array([1.0, 0, 0]) if abs(n[0]) < 0.9 else np.array([0, 1.0, 0])
+    u = np.cross(n, ref); u /= np.linalg.norm(u)
+    return u, np.cross(n, u)
+
+
+def _band_split(Q: np.ndarray, eps: float) -> List[np.ndarray]:
+    """Split a closed 2-D loop into trapezoids (as 2-D corner arrays).
+
+    Scan-line decomposition with the even-odd rule: between consecutive
+    vertex heights, the loop's edges crossing the band are sorted by x and
+    paired. A zero-width bridge contributes two coincident edges, which
+    pair up into a zero-width piece and are dropped, so bridged holes come
+    out as holes without having to be recognised.
+    """
+    n = len(Q)
+    ys = np.unique(np.round(Q[:, 1], 12))
+    E = [(Q[i], Q[(i + 1) % n]) for i in range(n)]
+    E = [(p, q) for p, q in E if abs(p[1] - q[1]) > eps]  # horizontal edges bound no band
+    out: List[np.ndarray] = []
+    for y0, y1 in zip(ys[:-1], ys[1:]):
+        if y1 - y0 <= eps:
+            continue
+        ym = 0.5 * (y0 + y1)
+        xs = []
+        for p, q in E:
+            lo, hi = (p, q) if p[1] < q[1] else (q, p)
+            if lo[1] <= ym < hi[1]:
+                t0 = (y0 - lo[1]) / (hi[1] - lo[1]); t1 = (y1 - lo[1]) / (hi[1] - lo[1])
+                x0 = lo[0] + t0 * (hi[0] - lo[0]); x1 = lo[0] + t1 * (hi[0] - lo[0])
+                xs.append((0.5 * (x0 + x1), x0, x1))
+        xs.sort()
+        for k in range(0, len(xs) - 1, 2):
+            _, a0, a1 = xs[k]; _, b0, b1 = xs[k + 1]
+            if (b0 - a0) <= eps and (b1 - a1) <= eps:
+                continue  # zero-width: a bridge
+            out.append(np.array([[a0, y0], [b0, y0], [b1, y1], [a1, y1]]))
+    return out
+
+
+def triangulate_faces(
+    verts: np.ndarray, faces: Sequence[Sequence[int]], max_degree: int = 4
+) -> Tuple[np.ndarray, List[List[int]]]:
+    """Triangulate every face with more than ``max_degree`` vertices.
+
+    Returns ``(verts, faces)``; new vertices are appended after the
+    original ones. Triangles and (by default) quads are kept as they are,
+    since HELIOS++ handles both. Larger polygons -- including the bridged
+    loops :mod:`ifc_to_ply` writes for faces with holes -- are cut into
+    horizontal bands in the face's own plane (even-odd rule), and each band
+    piece into two triangles. Corners are shared between neighbouring
+    bands, so the result has no gaps; the covered area equals the
+    polygon's area minus its holes.
+
+    Triangles are oriented like the input loop.
+    """
+    V = np.asarray(verts, dtype=np.float64)
+    extra: List[np.ndarray] = []
+    key: Dict[Tuple[float, float, float], int] = {}
+    base = len(V)
+
+    def vid(p3: np.ndarray) -> int:
+        k = (round(float(p3[0]), 9), round(float(p3[1]), 9), round(float(p3[2]), 9))
+        if k not in key:
+            key[k] = base + len(extra)
+            extra.append(p3)
+        return key[k]
+
+    out: List[List[int]] = []
+    for f in faces:
+        if len(f) <= max_degree:
+            out.append(list(f))
+            continue
+        P = V[list(f)]
+        u, v = _face_frame(P)
+        c = P.mean(axis=0)
+        n = np.cross(u, v)
+        Q = np.c_[(P - c) @ u, (P - c) @ v]
+        area2 = float(np.sum(Q[:, 0] * np.roll(Q[:, 1], -1) - np.roll(Q[:, 0], -1) * Q[:, 1]))
+        h = float(np.mean((P - c) @ n))  # plane offset (faces are planar)
+        scale = max(float(np.ptp(Q, axis=0).max()), 1e-12)
+        for T in _band_split(Q, 1e-9 * scale):
+            ids = [vid(c + x * u + y * v + h * n) for x, y in T]
+            for tri in ((ids[0], ids[1], ids[2]), (ids[0], ids[2], ids[3])):
+                if len(set(tri)) < 3:
+                    continue
+                out.append(list(tri) if area2 >= 0 else [tri[0], tri[2], tri[1]])
+    if extra:
+        V = np.vstack([V, np.asarray(extra)])
+    return V, out
+
+
 def write_obj(
     path: str,
     verts: np.ndarray,
     faces: Sequence[Sequence[int]],
     comments: Sequence[str] = (),
 ) -> str:
-    """Write a polygonal Wavefront OBJ. Faces may be any degree.
+    """Write a Wavefront OBJ with the faces exactly as given.
 
-    OBJ's ``f`` statement takes any number of indices, so a quad stays a
-    quad and a bridged 10-gon stays a 10-gon. Nothing is triangulated,
-    welded or re-ordered. Indices are written 1-based per the format.
+    Nothing is triangulated, welded or re-ordered here; :func:`ply_to_obj`
+    triangulates n-gons before calling this. Indices are written 1-based
+    per the format.
     """
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
     with open(path, "w") as fh:
@@ -195,10 +307,18 @@ def write_obj(
     return path
 
 
-def ply_to_obj(src: str, dst: str, comment: str = "") -> str:
-    """Convert a polygonal PLY to OBJ losslessly (see :func:`write_obj`)."""
+def ply_to_obj(src: str, dst: str, comment: str = "", triangulate: bool = True) -> str:
+    """Convert a PLY or OBJ mesh to an OBJ that HELIOS++ reads correctly.
+
+    Faces with more than four vertices are cut into triangles
+    (:func:`triangulate_faces`); HELIOS++ does not hit them reliably
+    otherwise. ``triangulate=False`` keeps every face as it is.
+    """
     verts, faces = read_mesh(src)
     comments = [f"converted from {os.path.basename(src)} by asbuiltbench"]
+    if triangulate:
+        verts, faces = triangulate_faces(verts, faces)
+        comments.append("faces with more than 4 vertices triangulated (band split)")
     if comment:
         comments.append(comment)
     return write_obj(dst, verts, faces, comments)
@@ -272,9 +392,8 @@ def prepare_sceneparts(
                 written.append(ply_to_obj(src, os.path.join(obj_dir, stem + ".obj")))
                 bar.update(1, name[:40])
             elif ext.lower() == ".obj":
-                dst = os.path.join(obj_dir, name)
-                shutil.copy(src, dst)
-                written.append(dst)
+                # Rewritten rather than copied, so n-gons get triangulated.
+                written.append(ply_to_obj(src, os.path.join(obj_dir, name)))
                 bar.update(1, name[:40])
     el = sidecar(ply_dir, "elements.csv")
     if el:

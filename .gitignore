@@ -1,0 +1,7 @@
+# python
+__pycache__/
+*.pyc
+
+# HELIOS++ workspaces and generated data
+helios_ws/
+*.odcache

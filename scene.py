@@ -31,7 +31,8 @@ from yattag import Doc, indent
 
 # Mesh formats this package reads. HELIOS++ itself only accepts Wavefront
 # .obj, loaded via the "objloader" filter -- it has no other mesh loader --
-# so .ply input is converted on the way in (losslessly, keeping n-gons; see
+# so .ply input is converted on the way in (faces with more than 4 vertices
+# are triangulated, as HELIOS++ does not hit them reliably; see
 # scanning.ply_to_obj).
 SUPPORTED_MESH_FORMATS = {".obj", ".ply"}
 

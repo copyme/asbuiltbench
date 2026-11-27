@@ -36,13 +36,14 @@ def _visible(files: List[str]) -> List[str]:
 
 
 def _convert_to_obj(src_path: str, dst_path: str) -> None:
-    """Copy .obj as-is, or convert .ply to .obj preserving face polygons.
+    """Convert .ply or .obj to the OBJ given to HELIOS++ (n-gons triangulated).
 
     This used to go through open3d's ``read_triangle_mesh``, which
     triangulated every face on the way past -- turning the polygonal
     output of :mod:`ifc_to_ply` back into the triangle soup it exists to
-    avoid, silently, on the way into the simulator. :func:`ply_to_obj`
-    copies faces of any degree straight across instead.
+    avoid. :func:`ply_to_obj` now keeps triangles and quads and triangulates
+    only faces with more than four vertices, which HELIOS++ does not hit
+    reliably.
 
     Formats other than .ply/.obj are no longer handled here. They were
     only ever reachable via open3d, which is no longer a dependency;
@@ -51,9 +52,6 @@ def _convert_to_obj(src_path: str, dst_path: str) -> None:
     ext = os.path.splitext(src_path)[1].lower()
     if ext not in SUPPORTED_MESH_FORMATS:
         raise ValueError(f"Unsupported mesh format {ext!r} for {src_path}")
-    if ext == ".obj":
-        shutil.copy(src_path, dst_path)
-        return
     if ext != ".ply":
         raise ValueError(
             f"{src_path}: only .ply and .obj sceneparts are supported. "

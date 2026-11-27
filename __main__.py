@@ -39,6 +39,8 @@ _COMMANDS = {
     "plan": ("planning", "compute scan positions (viewpoint planning)"),
     "scan": ("scanning", "plan/run a HELIOS++ TLS campaign over extracted meshes"),
     "benchmark": ("benchmark", "score a detection method against the ground truth"),
+    "decoys": ("decoys", "make absent (decoy) design elements to measure false detections"),
+    "ambiguous": ("ambiguity", "mark design elements whose surface lies on other elements' faces"),
     "faro-table": ("faro", "print the FARO Focus resolution/point-density table"),
 }
 
