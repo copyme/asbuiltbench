@@ -36,6 +36,7 @@ _COMMANDS = {
     "ifc-to-ply": ("ifc_to_ply", "split an IFC model into one polygonal PLY per element"),
     "deviate": ("deviations", "create an as-built copy with per-element deviations"),
     "schedule": ("schedule", "build a construction schedule / slice by time"),
+    "series": ("series", "scan a building part-built at several schedule dates (+ absent sets)"),
     "plan": ("planning", "compute scan positions (viewpoint planning)"),
     "scan": ("scanning", "plan/run a HELIOS++ TLS campaign over extracted meshes"),
     "benchmark": ("benchmark", "score a detection method against the ground truth"),
