@@ -124,6 +124,12 @@ _FALSE = {"0", "false", "no", "n", "f", "", "none", "no detection",
           "false positive", "not detected"}
 
 
+def _read_csv(path: str) -> List[Dict[str, str]]:
+    """All rows of a CSV file as dicts (the file is closed again)."""
+    with open(path, newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
 def _as_bool(v: str) -> bool:
     s = str(v).strip().lower()
     if s in _TRUE:
@@ -142,6 +148,12 @@ def _as_float(v) -> Optional[float]:
         return None if math.isnan(f) else f
     except (TypeError, ValueError):
         return None
+
+
+def _abs_or_none(v: Optional[float]) -> Optional[float]:
+    # Rotation is scored as a magnitude (truth: sqrt(tilt^2 + spin^2)); a signed angle must not
+    # count as an error of twice its size.
+    return None if v is None else abs(v)
 
 
 def load_detections(path: str) -> List[DetectionRecord]:
@@ -163,7 +175,7 @@ def load_detections(path: str) -> List[DetectionRecord]:
                     dx=_as_float(low.get("dx")),
                     dy=_as_float(low.get("dy")),
                     dz=_as_float(low.get("dz")),
-                    rotation_deg=_as_float(low.get("rotation_deg")),
+                    rotation_deg=_abs_or_none(_as_float(low.get("rotation_deg"))),
                     d_thickness_mm=_as_float(low.get("d_thickness_mm")),
                     confidence=_as_float(low.get("confidence")),
                     n_points=_as_float(low.get("n_points")),
@@ -267,7 +279,7 @@ def load_detections_mapped(
                     element=key,
                     detected=detected,
                     dx=num("dx"), dy=num("dy"), dz=num("dz"),
-                    rotation_deg=None if rot is None else abs(rot),
+                    rotation_deg=_abs_or_none(rot),
                     d_thickness_mm=num("d_thickness_mm"),
                     confidence=num("confidence"),
                     n_points=num("n_points"),
@@ -436,7 +448,7 @@ def _load_pivots(gt_rows, deviations_csv: Optional[str] = None) -> Dict[str, Tup
             continue
         xs = [_as_float(r.get(k)) for k in ("pivot_x", "pivot_y", "pivot_z")]
         if None not in xs:
-            piv[os.path.splitext(r.get("file", ""))[0]] = tuple(xs)
+            piv[_stem(r.get("file", ""))] = tuple(xs)
     if not deviations_csv:
         for r in gt_rows:
             ab = r.get("as_built_path") or ""
@@ -450,13 +462,13 @@ def _load_pivots(gt_rows, deviations_csv: Optional[str] = None) -> Dict[str, Tup
             if deviations_csv:
                 break
     if deviations_csv and os.path.exists(deviations_csv):
-        for r in csv.DictReader(open(deviations_csv, newline="")):
+        for r in _read_csv(deviations_csv):
             if str(r.get("modified", "")).strip().lower() != "true":
                 continue   # undeviated rows carry a dummy (0,0,0) pivot
             xs = [_as_float(r.get(k)) for k in ("pivot_x", "pivot_y", "pivot_z")]
             if None in xs:
                 continue
-            piv.setdefault(os.path.splitext(r.get("filename", ""))[0], tuple(xs))
+            piv.setdefault(_stem(r.get("filename", "")), tuple(xs))
     return piv
 
 
@@ -473,6 +485,228 @@ def _truth_shift(row: Dict[str, str], tol: "Tolerances") -> float:
     return math.sqrt(dx * dx + dy * dy + dz * dz)
 
 
+def _load_points_per_object(path: Optional[str]) -> Dict[str, float]:
+    """Simulated points per element, keyed by every id the scan step wrote."""
+    npts: Dict[str, float] = {}
+    if path and os.path.exists(path):
+        for r in _read_csv(path):
+            for k in ("global_id", "object_id", "master_id"):
+                if r.get(k):
+                    npts[str(r[k]).strip()] = float(r.get("n_points", 0) or 0)
+    return npts
+
+
+def _load_ambiguous(path: Optional[str]) -> set:
+    """File stems and GlobalIds of the elements `asbuiltbench ambiguous` marked ambiguous."""
+    out: set = set()
+    if path and os.path.exists(path):
+        for r in _read_csv(path):
+            if str(r.get("ambiguous", "0")).strip().lower() in ("1", "true", "yes"):
+                out.add(_stem(r.get("file", "")))
+                if r.get("global_id"):
+                    out.add(str(r["global_id"]).strip())
+    return out
+
+
+def _element_record(row: Dict[str, str], det: Optional[DetectionRecord], n_points: Optional[float],
+                    pivot, ambiguous: set, tol: Tolerances, min_points: int) -> Dict[str, object]:
+    """Truth and prediction of one ground-truth element, with its errors and scoring flags."""
+    truth_dev = str(row.get("modified", "")).strip().lower() == "true"
+    tdx = _as_float(row.get("dx")) or 0.0
+    tdy = _as_float(row.get("dy")) or 0.0
+    tdz = _as_float(row.get("dz")) or 0.0
+    ttilt = _as_float(row.get("tilt_deg")) or 0.0
+    tspin = _as_float(row.get("spin_z_deg")) or 0.0
+    ttrue_rot = math.sqrt(ttilt * ttilt + tspin * tspin)
+    tthick = _as_float(row.get("thickness_change_mm")) or 0.0
+
+    rec: Dict[str, object] = {
+        "global_id": row.get("global_id", ""),
+        "object_id": row.get("object_id", ""),
+        "master_id": row.get("master_id", ""),
+        "ifc_class": row.get("ifc_class", ""),
+        "file": row.get("file", ""),
+        "n_points": n_points if n_points is not None else "",
+        "scannable": (n_points is None) or (n_points >= min_points),
+        "truth_shift_m": _truth_shift(row, tol),
+        "in_scope": True,
+        "truth_deviated": truth_dev,
+        "truth_dx": tdx, "truth_dy": tdy, "truth_dz": tdz,
+        "truth_translation_m": math.sqrt(tdx * tdx + tdy * tdy + tdz * tdz),
+        "truth_rotation_deg": ttrue_rot,
+        "truth_thickness_mm": tthick,
+        "reported": det is not None,
+        "detected": bool(det.detected) if det else False,
+        "pred_dx": det.dx if det else None,
+        "pred_dy": det.dy if det else None,
+        "pred_dz": det.dz if det else None,
+        "pred_rotation_deg": det.rotation_deg if det else None,
+        "pred_thickness_mm": det.d_thickness_mm if det else None,
+        "confidence": det.confidence if det else None,
+        "runtime_s": det.runtime_s if det else None,
+    }
+    # Compare at the SAME point as the truth: if the method gave its full pose and the
+    # element's deviation pivot is known, evaluate the predicted displacement there.
+    rec["pred_ref"] = "method" if det else ""
+    pose = _pose_of(det) if (det and det.detected) else None
+    if pose is not None and pivot is not None:
+        px, py, pz = pivot
+        rec["pred_dx"] = pose[0] * px + pose[1] * py + pose[2] * pz + pose[3] - px
+        rec["pred_dy"] = pose[4] * px + pose[5] * py + pose[6] * pz + pose[7] - py
+        rec["pred_dz"] = pose[8] * px + pose[9] * py + pose[10] * pz + pose[11] - pz
+        rec["pred_ref"] = "pivot"
+    pdx, pdy, pdz = rec["pred_dx"], rec["pred_dy"], rec["pred_dz"]
+    if det and None not in (pdx, pdy, pdz):
+        rec["translation_error_m"] = math.sqrt((pdx - tdx) ** 2 + (pdy - tdy) ** 2 + (pdz - tdz) ** 2)
+    if det and det.rotation_deg is not None:
+        rec["rotation_error_deg"] = abs(det.rotation_deg - ttrue_rot)
+    if det and det.d_thickness_mm is not None:
+        rec["thickness_error_mm"] = abs(det.d_thickness_mm - tthick)
+    rec["in_scope"] = (tol.scope_m is None) or (rec["truth_shift_m"] <= tol.scope_m + 1e-9)
+    rec["ambiguous"] = bool(ambiguous) and (_stem(row.get("file", "")) in ambiguous
+                                            or str(row.get("global_id", "")).strip() in ambiguous)
+    # SCORED = the element can be judged: it received points, is within tolerance, and its
+    # surface is not hidden on/inside other elements.
+    rec["scored"] = bool(rec["scannable"] and rec["in_scope"] and not rec["ambiguous"])
+    return rec
+
+
+def _decoy_records(decoys_csv: Optional[str], by_key: Dict[str, DetectionRecord],
+                   unmatched: set) -> List[Dict[str, object]]:
+    """Decoys (design elements that were NOT built) and whether the method claimed each.
+    Matched keys are removed from ``unmatched``."""
+    out: List[Dict[str, object]] = []
+    if not decoys_csv:
+        return out
+    for row in _read_csv(decoys_csv):
+        stem = _stem(row.get("file", ""))
+        det = by_key.get(stem) or by_key.get(row.get("global_id", ""))
+        unmatched.discard(stem)
+        unmatched.discard(row.get("global_id", ""))
+        out.append({
+            "decoy": stem, "ifc_class": row.get("ifc_class", ""),
+            "source_file": row.get("source_file", ""), "offset_m": _as_float(row.get("offset_m")),
+            "spin_deg": _as_float(row.get("spin_deg")),
+            "reported": det is not None,
+            "claimed": bool(det.detected) if det else False,
+            "confidence": det.confidence if det else None,
+            "decision": (det.raw or {}).get("decision", "") if det else "",
+        })
+    return out
+
+
+def _detection_category(per, decoy_recs, unmatched_claimed: int, tol: Tolerances) -> CategoryScore:
+    """F1 of the detection decision over the scored elements, with every exclusion explained."""
+    # A method that was never run on the decoys has no rows for them. Counting those as "not
+    # claimed" would credit it with a perfect false-detection score, so only the decoys the
+    # method actually REPORTED are scored; with none reported, decoys are "not run".
+    decoys_reported = [d for d in decoy_recs if d["reported"]]
+    decoys_claimed = sum(1 for d in decoys_reported if d["claimed"])
+    scored = [r for r in per if r["scored"]]
+    out_scope = [r for r in per if r["scannable"] and not r["in_scope"] and not r.get("ambiguous")]
+    amb = [r for r in per if r.get("ambiguous")]
+    tp = sum(1 for r in scored if r["detected"])
+    fn = len(scored) - tp
+    unscannable_claimed = sum(1 for r in per if not r["scannable"] and r["detected"] and not r.get("ambiguous"))
+    # Out-of-scope elements exist, so claiming one is not a false detection; it is not credited
+    # either. Decoys are absent, so claiming one is. So is a claim on an element that is not in
+    # the ground truth at all (a row the method reported as "not detected" is no claim).
+    fp = unscannable_claimed + unmatched_claimed + decoys_claimed
+    prec = tp / (tp + fp) if (tp + fp) else 0.0
+    rec_ = tp / (tp + fn) if (tp + fn) else 0.0
+    f1 = 2 * prec * rec_ / (prec + rec_) if (prec + rec_) else 0.0
+    m = {"precision": prec, "recall": rec_, "f1": f1, "tp": tp, "fp": fp, "fn": fn}
+    if decoys_reported:
+        m.update({"decoys": len(decoys_reported), "decoys_claimed": decoys_claimed,
+                  "false_detection_rate": decoys_claimed / len(decoys_reported)})
+    if amb:
+        m.update({"ambiguous": len(amb), "ambiguous_claimed": sum(1 for r in amb if r["detected"])})
+    if tol.scope_m is not None:
+        m.update({"out_of_scope": len(out_scope),
+                  "out_of_scope_detected": sum(1 for r in out_scope if r["detected"])})
+    note = (f"{sum(1 for r in per if not r['scannable'])} element(s) had no simulated points and "
+            f"were excluded from the denominator")
+    if tol.scope_m is not None:
+        note += f"; {len(out_scope)} moved > {tol.scope_m} m ({tol.scope_measure}) were out of scope (excluded)"
+    if amb:
+        note += (f"; {len(amb)} ambiguous element(s) (surface on/inside other elements) excluded, "
+                 f"{sum(1 for r in amb if r['detected'])} of them claimed (not counted as false)")
+    if decoys_reported:
+        note += f"; {decoys_claimed}/{len(decoys_reported)} decoys (absent elements) claimed"
+        if len(decoys_reported) < len(decoy_recs):
+            note += f" ({len(decoy_recs) - len(decoys_reported)} decoys not reported by the method)"
+    elif decoy_recs:
+        note += "; method was NOT run on the decoys: false detections not measured"
+    else:
+        note += "; NO decoys: precision cannot be measured (every element exists)"
+    return CategoryScore("detection", 100.0 * f1, len(scored), m, note=note)
+
+
+def _continuous_category(per, name: str, key: str, tol_pass: float, tol_fail: float, unit: str,
+                         truth_key: Optional[str] = None) -> CategoryScore:
+    """Ramp score of an error quantity over the scored, detected elements, with a null baseline."""
+    # Restricted to scored elements, like the detection category: an element the scan never hit
+    # gives the method nothing to estimate from, so scoring its pose measures the scan plan.
+    vals = [r[key] for r in per if r["scored"] and r["detected"] and isinstance(r.get(key), float)]
+    if not vals:
+        return CategoryScore(name, None, 0, {}, note="method did not report this quantity")
+    e = np.asarray(vals)
+    score = 100.0 * float(np.mean(_ramp(e, tol_pass, tol_fail)))
+    detail = {
+        f"mae_{unit}": float(e.mean()),
+        f"rmse_{unit}": float(np.sqrt((e ** 2).mean())),
+        f"p95_{unit}": float(np.percentile(e, 95)),
+        f"max_{unit}": float(e.max()),
+        "tol_pass": tol_pass, "tol_fail": tol_fail,
+    }
+    note = ""
+    # Null baseline: what an estimator with no skill would score, by predicting zero deviation
+    # everywhere; its error on each element is the true magnitude. Without it a method can post a
+    # respectable score while being worse than saying nothing (measured on a real run: translation
+    # 64.6 with mean error 0.120 m against a zero-baseline 0.081 m).
+    if truth_key:
+        base_vals = [r[truth_key] for r in per
+                     if r["scored"] and r["detected"] and isinstance(r.get(key), float)
+                     and isinstance(r.get(truth_key), float)]
+        if base_vals:
+            b = np.abs(np.asarray(base_vals))
+            detail[f"baseline_mae_{unit}"] = float(b.mean())
+            detail["baseline_score"] = round(100.0 * float(np.mean(_ramp(b, tol_pass, tol_fail))), 1)
+            # Skill: fraction of the baseline's error removed. 1 = perfect, 0 = no better than
+            # predicting zero, negative = worse.
+            skill = 1.0 - (e.mean() / b.mean()) if b.mean() > 0 else 0.0
+            detail["skill"] = round(float(skill), 3)
+            if skill <= 0:
+                note = (f"NO SKILL: predicting zero would give {b.mean():.4g} {unit} error, this "
+                        f"method gives {e.mean():.4g} {unit}. The score is not evidence the "
+                        f"quantity is being measured.")
+    return CategoryScore(name, score, len(e), detail, note=note)
+
+
+def _pred_shift(r: Dict[str, object]) -> float:
+    return math.sqrt((r["pred_dx"] or 0) ** 2 + (r["pred_dy"] or 0) ** 2 + (r["pred_dz"] or 0) ** 2)
+
+
+def _deviation_flagging_category(per, tol: Tolerances) -> CategoryScore:
+    """Did the method identify WHICH elements are out of tolerance? (the QC question; separate
+    from pose accuracy: a method can estimate poses well on average and still flag wrong ones)"""
+    flagged = [r for r in per if r["scored"] and r["detected"] and isinstance(r.get("translation_error_m"), float)]
+    if not flagged:
+        return CategoryScore("deviation_flagging", None, 0, {}, note="needs reported translations")
+    truth = np.array([r["truth_translation_m"] > tol.deviation_threshold_m for r in flagged])
+    pred = np.array([_pred_shift(r) > tol.deviation_threshold_m for r in flagged])
+    tp = int((truth & pred).sum())
+    fp = int((~truth & pred).sum())
+    fn = int((truth & ~pred).sum())
+    tn = int((~truth & ~pred).sum())
+    p = tp / (tp + fp) if (tp + fp) else 0.0
+    r_ = tp / (tp + fn) if (tp + fn) else 0.0
+    f = 2 * p * r_ / (p + r_) if (p + r_) else 0.0
+    return CategoryScore("deviation_flagging", 100.0 * f, len(flagged),
+                         {"precision": p, "recall": r_, "f1": f, "tp": tp, "fp": fp, "fn": fn,
+                          "tn": tn, "threshold_m": tol.deviation_threshold_m})
+
+
 def benchmark(
     ground_truth_csv: str,
     detections: Sequence[DetectionRecord],
@@ -486,35 +720,21 @@ def benchmark(
 ) -> BenchmarkResult:
     """Score ``detections`` against ``ground_truth_csv``.
 
-    ``points_per_object_csv`` (written by the scan step) supplies how many
-    simulated points each element actually received. Elements with fewer
-    than ``min_points_for_scoring`` are excluded from the detection
-    denominator: they carry no evidence, so scoring them measures the scan
-    plan rather than the method.
+    ``points_per_object_csv`` (written by the scan step) supplies how many simulated points each
+    element actually received. Elements with fewer than ``min_points_for_scoring`` are excluded
+    from the detection denominator: they carry no evidence, so scoring them measures the scan plan
+    rather than the method. ``decoys_csv`` lists absent elements (claims on them are false
+    detections); ``ambiguous_csv`` lists elements no scan can separate (left out of recall, claims
+    on them not counted as false).
     """
     tol = tol or Tolerances()
-    gt_rows = list(csv.DictReader(open(ground_truth_csv, newline="")))
+    gt_rows = _read_csv(ground_truth_csv)
     if not gt_rows:
         raise ValueError(f"{ground_truth_csv} is empty")
-
-    npts: Dict[str, float] = {}
-    if points_per_object_csv and os.path.exists(points_per_object_csv):
-        for r in csv.DictReader(open(points_per_object_csv, newline="")):
-            for k in ("global_id", "object_id", "master_id"):
-                if r.get(k):
-                    npts[str(r[k]).strip()] = float(r.get("n_points", 0) or 0)
-
+    npts = _load_points_per_object(points_per_object_csv)
     pivots = _load_pivots(gt_rows, deviations_csv)
-    # Ambiguous elements (asbuiltbench ambiguous): their surface lies on / inside other elements,
-    # so no scan can separate their points. Left out of recall; claims on them are not false.
-    ambiguous = set()
-    if ambiguous_csv and os.path.exists(ambiguous_csv):
-        for r in csv.DictReader(open(ambiguous_csv, newline="")):
-            if str(r.get("ambiguous", "0")).strip() in ("1", "true", "True"):
-                ambiguous.add(_stem(r.get("file", "")))
-                if r.get("global_id"): ambiguous.add(str(r["global_id"]).strip())
+    ambiguous = _load_ambiguous(ambiguous_csv)
 
-    # Index detections by every key they might have used.
     by_key: Dict[str, DetectionRecord] = {}
     for d in detections:
         by_key.setdefault(d.element, d)
@@ -524,261 +744,43 @@ def benchmark(
     for row in gt_rows:
         keys = _match_key(row)
         det = next((by_key[k] for k in keys if k in by_key), None)
-        for k in keys:
-            unmatched.discard(k)
+        unmatched.difference_update(keys)
         n_points = next((npts[k] for k in keys if k in npts), None)
+        per.append(_element_record(row, det, n_points, pivots.get(_stem(row.get("file", ""))),
+                                   ambiguous, tol, min_points_for_scoring))
+    decoy_recs = _decoy_records(decoys_csv, by_key, unmatched)
+    unmatched_claimed = sum(1 for k in unmatched if by_key[k].detected)
 
-        truth_dev = str(row.get("modified", "")).strip().lower() == "true"
-        tdx = _as_float(row.get("dx")) or 0.0
-        tdy = _as_float(row.get("dy")) or 0.0
-        tdz = _as_float(row.get("dz")) or 0.0
-        ttilt = _as_float(row.get("tilt_deg")) or 0.0
-        tspin = _as_float(row.get("spin_z_deg")) or 0.0
-        ttrue_rot = math.sqrt(ttilt * ttilt + tspin * tspin)
-        tthick = _as_float(row.get("thickness_change_mm")) or 0.0
-
-        rec: Dict[str, object] = {
-            "global_id": row.get("global_id", ""),
-            "object_id": row.get("object_id", ""),
-            "master_id": row.get("master_id", ""),
-            "ifc_class": row.get("ifc_class", ""),
-            "file": row.get("file", ""),
-            "n_points": n_points if n_points is not None else "",
-            "scannable": (n_points is None) or (n_points >= min_points_for_scoring),
-            "truth_shift_m": _truth_shift(row, tol),
-            "in_scope": True,
-            "truth_deviated": truth_dev,
-            "truth_dx": tdx, "truth_dy": tdy, "truth_dz": tdz,
-            "truth_translation_m": math.sqrt(tdx * tdx + tdy * tdy + tdz * tdz),
-            "truth_rotation_deg": ttrue_rot,
-            "truth_thickness_mm": tthick,
-            "reported": det is not None,
-            "detected": bool(det.detected) if det else False,
-            "pred_dx": det.dx if det else None,
-            "pred_dy": det.dy if det else None,
-            "pred_dz": det.dz if det else None,
-            "pred_rotation_deg": det.rotation_deg if det else None,
-            "pred_thickness_mm": det.d_thickness_mm if det else None,
-            "confidence": det.confidence if det else None,
-            "runtime_s": det.runtime_s if det else None,
-        }
-        # Compare at the SAME point as the truth: if the method gave its full pose and the
-        # element's deviation pivot is known, evaluate the predicted displacement there.
-        rec["pred_ref"] = "method" if det else ""
-        pose = _pose_of(det) if (det and det.detected) else None
-        pv = pivots.get(os.path.splitext(row.get("file", ""))[0])
-        if pose is not None and pv is not None:
-            px, py, pz = pv
-            mx = pose[0] * px + pose[1] * py + pose[2] * pz + pose[3] - px
-            my = pose[4] * px + pose[5] * py + pose[6] * pz + pose[7] - py
-            mz = pose[8] * px + pose[9] * py + pose[10] * pz + pose[11] - pz
-            rec["pred_dx"], rec["pred_dy"], rec["pred_dz"] = mx, my, mz
-            rec["pred_ref"] = "pivot"
-        pdx, pdy, pdz = rec["pred_dx"], rec["pred_dy"], rec["pred_dz"]
-        if det and None not in (pdx, pdy, pdz):
-            rec["translation_error_m"] = math.sqrt(
-                (pdx - tdx) ** 2 + (pdy - tdy) ** 2 + (pdz - tdz) ** 2
-            )
-        if det and det.rotation_deg is not None:
-            rec["rotation_error_deg"] = abs(det.rotation_deg - ttrue_rot)
-        if det and det.d_thickness_mm is not None:
-            rec["thickness_error_mm"] = abs(det.d_thickness_mm - tthick)
-        rec["in_scope"] = (tol.scope_m is None) or (rec["truth_shift_m"] <= tol.scope_m + 1e-9)
-        rec["ambiguous"] = bool(ambiguous) and (_stem(row.get("file", "")) in ambiguous
-                                                or str(row.get("global_id", "")).strip() in ambiguous)
-        # SCORED = the element can be judged: it received points, is within tolerance, and its
-        # surface is not hidden on/inside other elements.
-        rec["scored"] = bool(rec["scannable"] and rec["in_scope"] and not rec["ambiguous"])
-        per.append(rec)
-
-    # Decoys: design elements that were NOT built (decoys.py). Claiming one is a false detection.
-    decoy_recs: List[Dict[str, object]] = []
-    if decoys_csv:
-        for row in csv.DictReader(open(decoys_csv, newline="")):
-            stem = _stem(row.get("file", ""))
-            det = by_key.get(stem) or by_key.get(row.get("global_id", ""))
-            unmatched.discard(stem); unmatched.discard(row.get("global_id", ""))
-            decoy_recs.append({
-                "decoy": stem, "ifc_class": row.get("ifc_class", ""),
-                "source_file": row.get("source_file", ""), "offset_m": _as_float(row.get("offset_m")),
-                "spin_deg": _as_float(row.get("spin_deg")),
-                "reported": det is not None,
-                "claimed": bool(det.detected) if det else False,
-                "confidence": det.confidence if det else None,
-                "decision": (det.raw or {}).get("decision", "") if det else "",
-            })
-    # A method that was never run on the decoys has no rows for them. Counting those as "not
-    # claimed" would credit it with a perfect false-detection score, so only the decoys the
-    # method actually REPORTED are scored; with none reported, decoys are "not run".
-    decoys_reported = [d for d in decoy_recs if d["reported"]]
-    decoys_claimed = sum(1 for d in decoys_reported if d["claimed"])
-
-    cats: List[CategoryScore] = []
-
-    # 1. Detection ---------------------------------------------------------
-    scannable = [r for r in per if r["scored"]]
-    out_scope = [r for r in per if r["scannable"] and not r["in_scope"] and not r.get("ambiguous")]
-    tp = sum(1 for r in scannable if r["detected"])
-    fn = len(scannable) - tp
-    unscannable_claimed = sum(
-        1 for r in per if not r["scannable"] and r["detected"] and not r.get("ambiguous")
-    )
-    amb = [r for r in per if r.get("ambiguous")]
-    # Out-of-scope elements exist, so claiming one is not a false detection; it is not credited
-    # either. Decoys are absent, so claiming one is.
-    fp = unscannable_claimed + len(unmatched) + decoys_claimed
-    prec = tp / (tp + fp) if (tp + fp) else 0.0
-    rec_ = tp / (tp + fn) if (tp + fn) else 0.0
-    f1 = 2 * prec * rec_ / (prec + rec_) if (prec + rec_) else 0.0
-    det_metrics = {"precision": prec, "recall": rec_, "f1": f1, "tp": tp, "fp": fp, "fn": fn}
-    if decoys_reported:
-        det_metrics.update({"decoys": len(decoys_reported), "decoys_claimed": decoys_claimed,
-                            "false_detection_rate": decoys_claimed / len(decoys_reported)})
-    if amb:
-        det_metrics.update({"ambiguous": len(amb), "ambiguous_claimed": sum(1 for r in amb if r["detected"])})
-    if tol.scope_m is not None:
-        det_metrics.update({"out_of_scope": len(out_scope),
-                            "out_of_scope_detected": sum(1 for r in out_scope if r["detected"])})
-    note = (f"{sum(1 for r in per if not r['scannable'])} element(s) had no simulated points and "
-            f"were excluded from the denominator")
-    if tol.scope_m is not None:
-        note += (f"; {len(out_scope)} moved > {tol.scope_m} m ({tol.scope_measure}) were out of "
-                 f"scope (excluded)")
-    if amb:
-        note += (f"; {len(amb)} ambiguous element(s) (surface on/inside other elements) excluded, "
-                 f"{sum(1 for r in amb if r['detected'])} of them claimed (not counted as false)")
-    if decoys_reported:
-        note += f"; {decoys_claimed}/{len(decoys_reported)} decoys (absent elements) claimed"
-        if len(decoys_reported) < len(decoy_recs):
-            note += f" ({len(decoy_recs) - len(decoys_reported)} decoys not reported by the method)"
-    elif decoy_recs:
-        note += "; method was NOT run on the decoys: false detections not measured"
-    else:
-        note += "; NO decoys: precision cannot be measured (every element exists)"
-    cats.append(CategoryScore("detection", 100.0 * f1, len(scannable), det_metrics, note=note))
-
-    # 2. Point labelling ---------------------------------------------------
-    # Only applicable once add_point_iou() has filled per-element IoUs; it then recomputes this
-    # category and the overall (FIX: they used to stay n/a / exclude it).
-    cats.append(_point_labelling_category(per, tol))
-
-    # 3-5. Continuous quantities ------------------------------------------
-    def continuous(name, key, tp_, tf_, unit, truth_key=None):
-        # Restricted to scannable elements, like the detection category:
-        # an element the scan never hit gives the method nothing to
-        # estimate from, so scoring its pose measures the scan plan.
-        vals = [
-            r[key] for r in per
-            if r["scored"] and r["detected"] and isinstance(r.get(key), float)
-        ]
-        if not vals:
-            return CategoryScore(name, None, 0, {},
-                                 note="method did not report this quantity")
-        e = np.asarray(vals)
-        score = 100.0 * float(np.mean(_ramp(e, tp_, tf_)))
-        detail = {
-            f"mae_{unit}": float(e.mean()),
-            f"rmse_{unit}": float(np.sqrt((e ** 2).mean())),
-            f"p95_{unit}": float(np.percentile(e, 95)),
-            f"max_{unit}": float(e.max()),
-            "tol_pass": tp_, "tol_fail": tf_,
-        }
-        note = ""
-
-        # Null baseline: what an estimator with no skill would score, by
-        # predicting zero deviation everywhere. Its error on each element is
-        # simply the true magnitude. Without this a method can post a
-        # respectable-looking score while being *worse than saying nothing* --
-        # measured on a real run, translation scored 64.6 with a mean error of
-        # 0.120 m against a zero-baseline error of 0.081 m. The score alone
-        # hid that completely.
-        if truth_key:
-            base_vals = [
-                r[truth_key] for r in per
-                if r["scored"] and r["detected"]
-                and isinstance(r.get(key), float)
-                and isinstance(r.get(truth_key), float)
-            ]
-            if base_vals:
-                b = np.abs(np.asarray(base_vals))
-                base_score = 100.0 * float(np.mean(_ramp(b, tp_, tf_)))
-                detail[f"baseline_mae_{unit}"] = float(b.mean())
-                detail["baseline_score"] = round(base_score, 1)
-                # Skill: fraction of the baseline's error removed. 1 = perfect,
-                # 0 = no better than predicting zero, negative = worse.
-                skill = 1.0 - (e.mean() / b.mean()) if b.mean() > 0 else 0.0
-                detail["skill"] = round(float(skill), 3)
-                if skill <= 0:
-                    note = (
-                        f"NO SKILL: predicting zero would give "
-                        f"{b.mean():.4g} {unit} error, this method gives "
-                        f"{e.mean():.4g} {unit}. The score is not evidence "
-                        f"the quantity is being measured."
-                    )
-        return CategoryScore(name, score, len(e), detail, note=note)
-
-    cats.append(continuous("translation", "translation_error_m",
-                           tol.translation_pass_m, tol.translation_fail_m, "m",
-                           truth_key="truth_translation_m"))
-    cats.append(continuous("rotation", "rotation_error_deg",
-                           tol.rotation_pass_deg, tol.rotation_fail_deg, "deg",
-                           truth_key="truth_rotation_deg"))
-    cats.append(continuous("dimension", "thickness_error_mm",
-                           tol.thickness_pass_mm, tol.thickness_fail_mm, "mm",
-                           truth_key="truth_thickness_mm"))
-
-    # 6. Deviation flagging ------------------------------------------------
-    # Did the method identify *which* elements are out of tolerance? This is
-    # the QC question, and it is separate from pose accuracy: a method can
-    # estimate poses well on average yet still flag the wrong elements.
-    flagged = [
-        r for r in per
-        if r["scored"] and r["detected"]
-        and isinstance(r.get("translation_error_m"), float)
+    cats = [
+        _detection_category(per, decoy_recs, unmatched_claimed, tol),
+        # Only applicable once add_point_iou() has filled per-element IoUs; it then recomputes
+        # this category and the overall.
+        _point_labelling_category(per, tol),
+        _continuous_category(per, "translation", "translation_error_m", tol.translation_pass_m,
+                             tol.translation_fail_m, "m", truth_key="truth_translation_m"),
+        _continuous_category(per, "rotation", "rotation_error_deg", tol.rotation_pass_deg,
+                             tol.rotation_fail_deg, "deg", truth_key="truth_rotation_deg"),
+        _continuous_category(per, "dimension", "thickness_error_mm", tol.thickness_pass_mm,
+                             tol.thickness_fail_mm, "mm", truth_key="truth_thickness_mm"),
+        _deviation_flagging_category(per, tol),
     ]
-    if flagged:
-        truth = np.array([
-            r["truth_translation_m"] > tol.deviation_threshold_m for r in flagged
-        ])
-        pred = np.array([
-            math.sqrt((r["pred_dx"] or 0) ** 2 + (r["pred_dy"] or 0) ** 2
-                      + (r["pred_dz"] or 0) ** 2) > tol.deviation_threshold_m
-            for r in flagged
-        ])
-        tp2 = int((truth & pred).sum())
-        fp2 = int((~truth & pred).sum())
-        fn2 = int((truth & ~pred).sum())
-        tn2 = int((~truth & ~pred).sum())
-        p2 = tp2 / (tp2 + fp2) if (tp2 + fp2) else 0.0
-        r2 = tp2 / (tp2 + fn2) if (tp2 + fn2) else 0.0
-        f2 = 2 * p2 * r2 / (p2 + r2) if (p2 + r2) else 0.0
-        cats.append(CategoryScore(
-            "deviation_flagging", 100.0 * f2, len(flagged),
-            {"precision": p2, "recall": r2, "f1": f2,
-             "tp": tp2, "fp": fp2, "fn": fn2, "tn": tn2,
-             "threshold_m": tol.deviation_threshold_m},
-        ))
-    else:
-        cats.append(CategoryScore("deviation_flagging", None, 0, {},
-                                  note="needs reported translations"))
-
     weights = weights or dict(DEFAULT_WEIGHTS)
-    overall = _overall(cats, weights)
-
+    det_detail = cats[0].detail
     runtimes = [r["runtime_s"] for r in per if isinstance(r.get("runtime_s"), float)]
     meta = {
         "elements_in_ground_truth": len(per),
-        "elements_with_points": len(scannable),
+        "elements_with_points": cats[0].n,
         "detections_supplied": len(detections),
         "detections_not_in_ground_truth": len(unmatched),
         "truth_deviated_elements": sum(1 for r in per if r["truth_deviated"]),
         "scope_m": tol.scope_m if tol.scope_m is not None else "",
-        "out_of_scope_elements": len(out_scope),
-        "decoys": len(decoys_reported),
-        "decoys_claimed": decoys_claimed,
+        "out_of_scope_elements": det_detail.get("out_of_scope", 0),
+        "decoys": det_detail.get("decoys", 0),
+        "decoys_claimed": det_detail.get("decoys_claimed", 0),
         "total_runtime_s": round(float(np.sum(runtimes)), 3) if runtimes else "",
     }
-    return BenchmarkResult(cats, per, overall, meta, weights=weights, tol=tol, decoys=decoy_recs)
+    return BenchmarkResult(cats, per, _overall(cats, weights), meta, weights=weights, tol=tol,
+                           decoys=decoy_recs)
 
 
 DETECTABILITY_BINS: Sequence[Tuple[int, int]] = (
@@ -860,7 +862,6 @@ def class_breakdown(
         scannable = [r for r in items if r.get("scored", r["scannable"])]
         det = [r for r in scannable if r["detected"]]
         tp = len(det)
-        fn = len(scannable) - tp
         prec = tp / len(det) if det else 0.0   # within-class: no phantom rows
         recall = tp / len(scannable) if scannable else 0.0
 
@@ -1097,10 +1098,14 @@ def _read_point_cloud(path: str, id_field: Optional[str]):
         n = int(next(h for h in header if h.startswith("element vertex")).split()[-1])
         props = [h.split()[1:] for h in header if h.startswith("property")]
         names = [p[-1] for p in props]
-        np_map = {"double": "<f8", "float": "<f4", "uchar": "u1", "char": "i1",
-                  "int": "<i4", "uint": "<u4", "short": "<i2", "ushort": "<u2"}
-        if fmt.startswith("binary_little"):
-            dt = np.dtype([(p[-1], np_map[p[0]]) for p in props])
+        # both PLY spellings of each type (HELIOS++ and others write float32 / int32 / uint8 ...)
+        np_map = {"double": "f8", "float64": "f8", "float": "f4", "float32": "f4",
+                  "uchar": "u1", "uint8": "u1", "char": "i1", "int8": "i1",
+                  "int": "i4", "int32": "i4", "uint": "u4", "uint32": "u4",
+                  "short": "i2", "int16": "i2", "ushort": "u2", "uint16": "u2"}
+        if fmt.startswith("binary"):
+            end = "<" if fmt.startswith("binary_little") else ">"
+            dt = np.dtype([(p[-1], end + np_map[p[0]]) for p in props])
             # memmap, not read(): a merged survey is routinely 25 million
             # points, and reading the body into a bytes object first costs a
             # gigabyte that is immediately redundant with the array built from

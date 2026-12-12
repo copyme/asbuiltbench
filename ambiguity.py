@@ -53,6 +53,11 @@ def _winding(tris: np.ndarray, S: np.ndarray) -> np.ndarray:
     sign depends on face orientation; |w| is used). Van Oosterom & Strackee solid angles."""
     if not len(tris) or not len(S):
         return np.zeros(len(S))
+    # (samples x triangles x 3) temporaries: bound them to ~2 million entries per chunk, or a
+    # curved element with thousands of triangles needs gigabytes for 4000 samples.
+    step = max(1, 2_000_000 // max(1, len(tris)))
+    if len(S) > step:
+        return np.concatenate([_winding(tris, S[i:i + step]) for i in range(0, len(S), step)])
     a = tris[None, :, 0, :] - S[:, None, :]
     b = tris[None, :, 1, :] - S[:, None, :]
     c = tris[None, :, 2, :] - S[:, None, :]
@@ -114,13 +119,17 @@ def _samples(face, spacing: float, cap: int) -> np.ndarray:
         s = np.sqrt(r1)
         pts.append((1 - s)[:, None] * a + (s * (1 - r2))[:, None] * b + (s * r2)[:, None] * c)
     pts = np.concatenate(pts) if pts else np.zeros((0, 3))
-    return pts[:cap]
+    if len(pts) > cap:
+        # spread over the whole face; the first `cap` would cover only its first fan triangles
+        pts = pts[np.linspace(0, len(pts) - 1, cap).astype(int)]
+    return pts
 
 
 def compute(gt_csv: str, out_csv: str, tol: float = 0.02, margin: float = 0.02,
             threshold: float = 0.9, spacing: float = 0.05, cap: int = 4000,
             design_dir: Optional[str] = None) -> str:
-    rows = list(csv.DictReader(open(gt_csv, newline="")))
+    with open(gt_csv, newline="") as fh:
+        rows = list(csv.DictReader(fh))
     by_file: Dict[str, Dict[str, str]] = {}
     for r in rows:
         by_file.setdefault(os.path.splitext(r["file"])[0], r)

@@ -516,6 +516,7 @@ class ExtractedElement:
     num_vertices: int
     num_faces: int
     max_face_degree: int
+    n_parts: int = 1
 
 
 @dataclass
@@ -597,6 +598,11 @@ class IfcExtractor:
     origin: object = "auto"
     progress: Optional[bool] = None
     manifest_name: str = "elements.csv"
+    # "element": one mesh per IFC element (default). "assembly": one mesh per top-level
+    # IfcElementAssembly, merging all its parts (precast models: a schedule task installs a
+    # whole assembly -- a wall panel with its embedded plates and fixings -- not its parts).
+    # Parts in no assembly stay single elements.
+    group_by: str = "element"
     elements: List[ExtractedElement] = field(default_factory=list, init=False)
     n_faces_split: int = field(default=0, init=False)
     n_faces_dropped: int = field(default=0, init=False)
@@ -695,7 +701,6 @@ class IfcExtractor:
         return path
 
     def _wanted(self, element) -> bool:
-        cls = element.is_a()
         if self.include_classes and not any(
             element.is_a(c) for c in self.include_classes
         ):
@@ -715,6 +720,8 @@ class IfcExtractor:
         model = ifcopenshell.open(self.ifc_path)
         settings = self._settings()
 
+        if self.group_by not in ("element", "assembly"):
+            raise ValueError(f"group_by must be 'element' or 'assembly', got {self.group_by!r}")
         products = [p for p in model.by_type("IfcProduct") if self._wanted(p)]
         n_all = len(model.by_type("IfcProduct"))
         bar.note(
@@ -750,6 +757,8 @@ class IfcExtractor:
 
         seen: Dict[str, int] = {}
         skipped = 0
+        owner = self._assembly_owner(model) if self.group_by == "assembly" else None
+        groups: Dict[str, list] = {}
         cancelled = False
         # `products` is the ceiling, not the exact count: elements whose
         # representation evaluates to nothing never reach the iterator, so
@@ -762,11 +771,20 @@ class IfcExtractor:
             with Cancellable(on_request=notice) as cancel:
                 while True:
                     shape = it.get()
-                    rec = self._write_shape(shape, seen)
-                    if rec is not None:
-                        self.elements.append(rec)
+                    if owner is not None:
+                        mesh = self._mesh_of(shape)
+                        if mesh is None:
+                            skipped += 1
+                        else:
+                            gid = getattr(shape, "guid", "") or ""
+                            groups.setdefault(owner.get(gid, gid), []).append((shape, mesh))
+                        rec = None
                     else:
-                        skipped += 1
+                        rec = self._write_shape(shape, seen)
+                        if rec is not None:
+                            self.elements.append(rec)
+                        else:
+                            skipped += 1
                     bar.update(
                         1,
                         f"{len(self.elements)} written"
@@ -777,6 +795,9 @@ class IfcExtractor:
                         break
                     if not it.next():
                         break
+
+        if owner is not None:
+            self._write_groups(model, groups, seen)
 
         # Written even on cancellation: a partial extraction is still a
         # usable sceneparts directory, and without the manifest the IFC
@@ -803,33 +824,37 @@ class IfcExtractor:
             )
         return self.elements
 
-    def _write_shape(self, shape, seen: Dict[str, int]) -> Optional[ExtractedElement]:
-        geom = shape.geometry
-        verts = np.asarray(geom.verts, dtype=np.float64).reshape(-1, 3)
+    def _mesh_of(self, shape):
+        """(vertices, faces) of an evaluated shape, cleaned; None when nothing usable is left.
+        Vertices are in model coordinates (the origin shift is applied when writing)."""
+        verts = np.asarray(shape.geometry.verts, dtype=np.float64).reshape(-1, 3)
         if len(verts) == 0:
             return None
-
-        faces = _normalise_faces(geom.faces, verts, self.hole_policy)
+        faces = _normalise_faces(shape.geometry.faces, verts, self.hole_policy)
         faces, n_dropped = _drop_degenerate_faces(faces, verts, self.min_face_area)
         self.n_faces_dropped += n_dropped
         faces, n_split = _limit_face_degree(faces, verts, self.max_face_degree)
         self.n_faces_split += n_split
-        if len(faces) < self.min_faces:
+        if not faces:
             return None
-        verts, faces = _drop_unused_vertices(verts, faces)
+        return _drop_unused_vertices(verts, faces)
+
+    def _write_shape(self, shape, seen: Dict[str, int]) -> Optional[ExtractedElement]:
+        mesh = self._mesh_of(shape)
+        if mesh is None or len(mesh[1]) < self.min_faces:
+            return None
+        return self._write_mesh(getattr(shape, "guid", "") or "", getattr(shape, "type", "") or "IfcProduct",
+                                getattr(shape, "name", "") or "", mesh[0], mesh[1], seen)
+
+    def _write_mesh(self, gid: str, ifc_class: str, name: str, verts: np.ndarray, faces,
+                    seen: Dict[str, int], n_parts: int = 1, extra_comments=()) -> ExtractedElement:
         verts = verts - self._resolve_origin(verts)
-
-        gid = getattr(shape, "guid", "") or ""
-        ifc_class = getattr(shape, "type", "") or "IfcProduct"
-        name = getattr(shape, "name", "") or ""
-
         base = f"{_slug(ifc_class)}_{_slug(name)}_{_slug(gid, 32)}"
         n = seen.get(base, 0)
         seen[base] = n + 1
         if n:
             base = f"{base}_{n}"
         path = os.path.join(self.output_dir, base + ".ply")
-
         write_ply(
             path,
             verts,
@@ -840,8 +865,8 @@ class IfcExtractor:
                 f"IfcClass {ifc_class}",
                 f"IfcName {name}",
                 f"source {os.path.basename(self.ifc_path)}",
-                "origin_offset "
-                + " ".join(repr(float(v)) for v in self._resolve_origin(verts)),
+                "origin_offset " + " ".join(repr(float(v)) for v in self._resolve_origin(verts)),
+                *extra_comments,
             ],
         )
         return ExtractedElement(
@@ -852,7 +877,48 @@ class IfcExtractor:
             num_vertices=len(verts),
             num_faces=len(faces),
             max_face_degree=max(len(f) for f in faces),
+            n_parts=n_parts,
         )
+
+    @staticmethod
+    def _assembly_owner(model) -> Dict[str, str]:
+        """GlobalId of each part -> GlobalId of its TOP-LEVEL IfcElementAssembly (assemblies nest:
+        a wall element contains sub-assemblies of fixings). Parts in no assembly are absent."""
+        owner: Dict[str, str] = {}
+
+        def walk(assembly, top):
+            for rel in getattr(assembly, "IsDecomposedBy", None) or ():
+                for o in rel.RelatedObjects:
+                    if o.is_a("IfcElementAssembly"):
+                        walk(o, top)
+                    else:
+                        owner[o.GlobalId] = top
+        for a in model.by_type("IfcElementAssembly"):
+            if not getattr(a, "Decomposes", None):
+                walk(a, a.GlobalId)
+        return owner
+
+    def _write_groups(self, model, groups: Dict[str, list], seen: Dict[str, int]) -> None:
+        """One mesh per assembly: the parts' meshes concatenated (faces re-indexed)."""
+        for key in sorted(groups):
+            parts = groups[key]
+            ent = model.by_guid(key) if key else None
+            if ent is not None and ent.is_a("IfcElementAssembly"):
+                cls, name = "IfcElementAssembly", ent.Name or ""
+            else:                       # a part in no assembly: written as itself
+                shape = parts[0][0]
+                cls, name = getattr(shape, "type", "") or "IfcProduct", getattr(shape, "name", "") or ""
+            V, F, off = [], [], 0
+            for _shape, (v, f) in parts:
+                V.append(v)
+                F.extend([[i + off for i in face] for face in f])
+                off += len(v)
+            if len(F) < self.min_faces:
+                continue
+            classes = sorted({getattr(sh, "type", "") for sh, _ in parts})
+            extra = [f"parts {len(parts)}", "part_classes " + " ".join(classes)] if cls == "IfcElementAssembly" else []
+            self.elements.append(self._write_mesh(key, cls, name, np.concatenate(V), F, seen,
+                                                  n_parts=len(parts), extra_comments=extra))
 
     def _write_manifest(self) -> str:
         """Write the element <-> file table.
@@ -866,7 +932,8 @@ class IfcExtractor:
         with open(path, "w", newline="") as fh:
             wr = csv.writer(fh)
             wr.writerow(
-                ["filename", "global_id", "ifc_class", "name", "num_vertices", "num_faces", "max_face_degree"]
+                ["filename", "global_id", "ifc_class", "name", "num_vertices", "num_faces", "max_face_degree",
+                 "n_parts"]
             )
             for e in sorted(self.elements, key=lambda e: os.path.basename(e.path)):
                 wr.writerow(
@@ -878,6 +945,7 @@ class IfcExtractor:
                         e.num_vertices,
                         e.num_faces,
                         e.max_face_degree,
+                        e.n_parts,
                     ]
                 )
         return path
@@ -937,6 +1005,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    help="split faces above this many vertices into triangles "
                         "(255 is PLY's hard limit; 0 disables the check)")
     p.add_argument("--local-coords", action="store_true", help="do not bake placements")
+    p.add_argument("--group-by", choices=["element", "assembly"], default="element",
+                   help="one mesh per IFC element (default) or per top-level IfcElementAssembly "
+                        "(precast models, whose schedule installs whole assemblies)")
     g = p.add_mutually_exclusive_group()
     g.add_argument(
         "--progress",
@@ -973,6 +1044,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ),
             use_world_coords=not a.local_coords,
             progress=a.progress,
+            group_by=a.group_by,
         )
     except KeyboardInterrupt as exc:
         print(f"\n{exc}", file=sys.stderr)

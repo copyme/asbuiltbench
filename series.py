@@ -31,6 +31,13 @@ Usage::
     python -m asbuiltbench series As_Built/ --designed As_Designed/ -o series/ \\
         --at 100 --at 200 --at 300 --at 400 --positions positions.txt \\
         --workspace helios_ws --job-name valencia --run --scan-args "--density fast"
+
+With a real programme (Postiaukio: precast assemblies, actual finish dates), one epoch every two
+weeks plus the completed state::
+
+    python -m asbuiltbench ifc-to-ply postiaukio.ifc -o As_Designed --group-by assembly --binary
+    python -m asbuiltbench series As_Designed --designed As_Designed -o series \
+        --table "Postiaukio Precast Schedule Latest.xlsx" --every 14 --positions positions.txt
 """
 from __future__ import annotations
 
@@ -102,9 +109,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("parts_dir", help="sceneparts to build (normally As_Built/)")
     p.add_argument("--designed", required=True, help="design meshes (As_Designed/), same file names")
     p.add_argument("-o", "--output", required=True, help="series directory")
-    p.add_argument("--at", type=float, action="append", required=True, help="epoch day; repeatable")
-    p.add_argument("--schedule", default=None, help="existing schedule.csv (default: infer one)")
-    p.add_argument("--ifc", default=None, help="IFC with IfcTask dates, if any")
+    p.add_argument("--schedule", dest="load", default=None,
+                   help="existing schedule.csv to use as is (default: build one into <parts_dir>/schedule.csv)")
+    _schedule.add_schedule_args(p)   # --ifc / --table ... / --at / --every / --from / --to
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--positions", help="fixed station file used for every epoch")
     g.add_argument("--replan", action="store_true", help="plan stations per epoch (`plan`)")
@@ -121,23 +128,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     os.makedirs(out, exist_ok=True)
     epoch_root = os.path.join(out, "epochs")
 
-    # 1. schedule + epochs
-    sargs = [a.parts_dir, "--epoch-dir", epoch_root, "-q"]
-    if a.schedule:
-        sargs += ["-o", a.schedule]
-    if a.ifc:
-        sargs += ["--ifc", a.ifc]
-    for d in a.at:
-        sargs += ["--at", f"{d:g}"]
-    rc = _schedule.main(sargs)
-    if rc:
-        return rc
-    sched_path = a.schedule or os.path.join(a.parts_dir, "schedule.csv")
-    sched = _schedule.load_schedule(sched_path)
+    # 1. schedule (loaded as given, or built: inferred + IFC / table dates) and its epochs
+    for k, v in (("level_tol", 1.5), ("support_tol", 0.35), ("crew_size", 6), ("duration_scale", 1.0)):
+        setattr(a, k, v)
+    sched = _schedule.build_or_load(a, a.parts_dir, not a.quiet)
+    if not a.load:
+        _schedule.write_schedule(sched, os.path.join(a.parts_dir, "schedule.csv"))
+    days = _schedule.epoch_days(sched, a.at or [], a.every, a.start, a.end)
+    if not days:
+        p.error("no epoch: give --at and/or --every")
+    for d in days:
+        try:
+            _schedule.write_epoch(a.parts_dir, sched, d, os.path.join(epoch_root, _schedule.epoch_tag(d)),
+                                  progress=not a.quiet)
+        except ValueError as err:      # nothing built yet at that date
+            print(f"series: {err}")
 
     rows = []
-    for d in a.at:
-        tag = f"day_{d:g}"
+    for d in days:
+        tag = _schedule.epoch_tag(d)
         ep = os.path.join(epoch_root, tag)
         if not os.path.isdir(ep):
             print(f"series: no epoch directory {ep}; skipped")
@@ -160,7 +169,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             + (["--run"] if a.run else []) + (["-q"] if a.quiet else []) + shlex.split(a.scan_args))
         if rc:
             return rc
-        rows.append({"day": f"{d:g}", "built": n_b, "absent": n_a, "epoch_parts": ep,
+        date = ""
+        if sched.day0:
+            import datetime as _dt
+            date = (_dt.datetime.fromisoformat(sched.day0) + _dt.timedelta(days=d)).date().isoformat()
+        rows.append({"day": f"{d:g}", "date": date, "built": n_b, "absent": n_a, "epoch_parts": ep,
                      "designed_built": os.path.join(out, "designed", tag),
                      "designed_absent": os.path.join(out, "absent", tag),
                      "positions": os.path.abspath(pos), "job": job,

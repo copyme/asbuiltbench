@@ -596,6 +596,17 @@ than counted as misses.
 `scene.py`, `spec.py`, `survey.py`, `pipeline.py` are the older single-shot path
 kept for compatibility; the CLI above supersedes them.
 
+## Tests
+
+Unit tests (pytest; no HELIOS++ or IFC file needed, everything is built from small synthetic
+meshes and tables):
+
+    cd asbuiltbench && python -m pytest -q tests
+
+They cover the scoring (detection counts with decoys, scope and ambiguous elements, pose
+evaluated at the deviation pivot, null-baseline skill, deviation flagging, point IoU), the
+loaders, the PLY readers, the ambiguity check, decoy placement and the `series` epochs.
+
 ## Requirements
 
 See `requirements.txt`, plus HELIOS++ itself

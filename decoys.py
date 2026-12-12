@@ -61,7 +61,8 @@ _PLY_T = {"char": "b", "int8": "b", "uchar": "B", "uint8": "B", "short": "h", "i
 
 
 def read_ply(path: str) -> Tuple[np.ndarray, List[List[int]]]:
-    data = open(path, "rb").read()
+    with open(path, "rb") as fh:
+        data = fh.read()
     end = data.index(b"end_header") + len(b"end_header")
     while data[end:end + 1] in (b"\r", b"\n"):
         end += 1
@@ -177,7 +178,8 @@ def make_decoys(gt_csv: str, out_dir: str, n: int = 300, seed: int = 0,
                 bboxes_csv: Optional[str] = None, design_dir: Optional[str] = None,
                 max_tries: int = 50) -> str:
     rng = np.random.default_rng(seed)
-    gt = list(csv.DictReader(open(gt_csv, newline="")))
+    with open(gt_csv, newline="") as fh:
+        gt = list(csv.DictReader(fh))
     # one row per mesh file (a multi-part element has several part rows)
     by_file: Dict[str, Dict[str, str]] = {}
     for r in gt:
@@ -185,7 +187,9 @@ def make_decoys(gt_csv: str, out_dir: str, n: int = 300, seed: int = 0,
 
     npts: Dict[str, float] = {}
     if points_per_object:
-        for r in csv.DictReader(open(points_per_object, newline="")):
+        with open(points_per_object, newline="") as fh:
+            ppo_rows = list(csv.DictReader(fh))
+        for r in ppo_rows:
             for k in ("global_id", "object_id", "master_id"):
                 if r.get(k):
                     npts[str(r[k]).strip()] = npts.get(str(r[k]).strip(), 0.0) + float(r.get("n_points", 0) or 0)
@@ -193,7 +197,9 @@ def make_decoys(gt_csv: str, out_dir: str, n: int = 300, seed: int = 0,
     # Where every real element actually is (as built): its AABB, by class.
     boxes: Dict[str, List[Tuple[str, np.ndarray]]] = {}
     if bboxes_csv:
-        for r in csv.DictReader(open(bboxes_csv, newline="")):
+        with open(bboxes_csv, newline="") as fh:
+            bbox_rows = list(csv.DictReader(fh))
+        for r in bbox_rows:
             b = np.array([float(r[k]) for k in ("xmin", "ymin", "zmin", "xmax", "ymax", "zmax")])
             boxes.setdefault(r["ifc_class"], []).append((_stem(r["file"]), b))
     else:

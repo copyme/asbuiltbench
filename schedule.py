@@ -14,6 +14,17 @@ linked to products through ``IfcRelAssignsToProduct`` and sequenced by
 ``IfcRelSequence``. Most models in the wild have none of this, so it is
 tried first and falls back quietly.
 
+**From a project schedule table** (``--table``): a CSV or Excel export of the
+contractor's programme, one row per task with the GlobalIds it builds (one
+id, or several separated by commas -- an assembly) and its dates. This is
+what real projects have; the Postiaukio precast schedule (sheet "Task
+Instances": ``Assembly_GUID`` / ``Parts_GUID``, ``Planned Start Time``,
+``Actual Finish Time``) is the reference case. Its tasks install whole precast
+assemblies, so export the IFC with ``ifc-to-ply --group-by assembly`` and use
+``--guid-col Assembly_GUID`` (the default). Calendar dates become days since ``day0`` (the
+earliest start, or ``--day0``), stored in ``schedule.json`` so epochs can
+be asked for by date.
+
 **Inferred from geometry**, otherwise. Structures are built bottom-up and
 support-first, and both facts are recoverable from the meshes:
 
@@ -59,6 +70,8 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 import numpy as np
 
 from .partset import resolve_parts, sidecar, write_layer
+
+_MESH_EXT = (".ply", ".obj", ".stl", ".off")
 from .progress import Progress
 from .scanning import read_mesh, _MESH_EXT
 
@@ -68,6 +81,9 @@ __all__ = [
     "ScheduleEntry",
     "Schedule",
     "read_ifc_schedule",
+    "read_table_schedule",
+    "apply_dates",
+    "parse_day",
     "infer_schedule",
     "load_schedule",
     "write_schedule",
@@ -137,10 +153,11 @@ class Schedule:
     entries: List[ScheduleEntry]
     source: str = "inferred"
     note: str = ""
+    day0: str = ""  # ISO date of day 0 when the dates came from a calendar (table / IFC)
 
     @property
     def duration_days(self) -> float:
-        return max((e.finish_day for e in self.entries), default=0.0)
+        return max((e.finish_day for e in self.entries if math.isfinite(e.finish_day)), default=0.0)
 
     def by_filename(self) -> Dict[str, ScheduleEntry]:
         return {e.filename: e for e in self.entries}
@@ -219,6 +236,118 @@ def read_ifc_schedule(ifc_path: str) -> Optional[Dict[str, Tuple[float, float]]]
         return None
     zero = min(stamps)
     return {k: (s - zero, f - zero) for k, (s, f) in out.items()}
+
+
+# --------------------------------------------------------------------------
+# From a project schedule table (CSV / Excel)
+# --------------------------------------------------------------------------
+
+def _read_table(path: str, sheet: Optional[str]):
+    import pandas as pd
+    if path.lower().endswith((".xlsx", ".xlsm", ".xls")):
+        return pd.read_excel(path, sheet_name=sheet or 0)
+    return pd.read_csv(path)
+
+
+def read_table_schedule(
+    path: str,
+    guid_col: str = "Assembly_GUID",
+    finish_col: str = "Actual Finish Time",
+    start_col: Optional[str] = "Planned Start Time",
+    sheet: Optional[str] = "Task Instances",
+    day0: Optional[str] = None,
+) -> Tuple[Dict[str, Tuple[float, float]], str]:
+    """Start/finish day per GlobalId from a schedule table, and the ISO date of day 0.
+
+    ``guid_col`` may hold several ids per row (comma or semicolon separated):
+    every id of the row gets the row's dates. Dates may be calendar dates
+    (converted to days since ``day0``; default the earliest start) or plain
+    numbers (already days; ``day0`` is then empty). A row without a finish
+    date is skipped (not built in this programme). An id listed in several
+    rows keeps its LATEST finish: it is complete only when its last task is.
+    ``start_col`` missing or empty -> start = finish.
+    """
+    import pandas as pd
+
+    df = _read_table(path, sheet if path.lower().endswith((".xlsx", ".xlsm", ".xls")) else None)
+    for c in [guid_col, finish_col] + ([start_col] if start_col else []):
+        if c not in df.columns:
+            raise ValueError(f"{path}: no column {c!r}; columns are {list(df.columns)}")
+    numeric = pd.api.types.is_numeric_dtype(df[finish_col])
+    conv = (lambda col: pd.to_numeric(df[col], errors="coerce")) if numeric else \
+        (lambda col: pd.to_datetime(df[col], errors="coerce"))
+    fin = conv(finish_col)
+    sta = conv(start_col) if start_col and start_col in df.columns else fin
+    sta = sta.where(sta.notna(), fin)
+    ok = fin.notna()
+    if not ok.any():
+        raise ValueError(f"{path}: no parsable date in {finish_col!r}")
+    if numeric:
+        day0_iso = ""
+        to_day = lambda v: float(v)
+    else:
+        z = pd.Timestamp(day0) if day0 else min(sta[ok].min(), fin[ok].min())
+        day0_iso = z.isoformat()
+        to_day = lambda v: (v - z).total_seconds() / 86400.0
+    out: Dict[str, Tuple[float, float]] = {}
+    for g, s_, f_ in zip(df[guid_col][ok], sta[ok], fin[ok]):
+        if not isinstance(g, str):
+            continue
+        sd, fd = to_day(s_), to_day(f_)
+        for gid in g.replace(";", ",").split(","):
+            gid = gid.strip().strip("[]'\" ")
+            if not gid:
+                continue
+            if gid not in out or fd > out[gid][1]:
+                out[gid] = (min(sd, fd), fd)
+    return out, day0_iso
+
+
+def apply_dates(sched: Schedule, dates: Dict[str, Tuple[float, float]], source: str,
+                unscheduled: str = "inferred") -> None:
+    """Overwrite entries' dates with external ones (IFC tasks, schedule table), by GlobalId.
+
+    ``unscheduled`` decides elements the external schedule does not list:
+      * ``inferred`` -- keep the geometric estimate (its day scale is NOT the calendar's:
+        only sensible when nearly everything is listed);
+      * ``never``    -- never built (absent from every epoch: finish = +inf);
+      * ``always``   -- already there at day 0 (e.g. existing structure).
+    """
+    hit = 0
+    for e in sched.entries:
+        if e.global_id in dates:
+            e.start_day, e.finish_day = dates[e.global_id]
+            e.duration_days = e.finish_day - e.start_day
+            e.source = source
+            hit += 1
+        elif unscheduled == "never":
+            e.start_day = e.finish_day = math.inf
+            e.duration_days = 0.0
+            e.source = "unscheduled"
+        elif unscheduled == "always":
+            e.start_day = e.finish_day = e.duration_days = 0.0
+            e.source = "unscheduled"
+        elif unscheduled != "inferred":
+            raise ValueError(f"unscheduled must be inferred|never|always, got {unscheduled!r}")
+    n = len(sched.entries)
+    sched.source = source if hit == n else f"{source}+{unscheduled}"
+    sched.note = f"{hit}/{n} elements dated by {source}; the other {n - hit}: {unscheduled}"
+    unknown = len(set(dates) - {e.global_id for e in sched.entries})
+    if unknown:
+        sched.note += f"; {unknown} scheduled ids match no part"
+
+
+def parse_day(value: str, day0: str = "") -> float:
+    """An epoch given as a day number ("120") or, when the schedule has a calendar day 0,
+    as a date ("2023-09-01")."""
+    try:
+        return float(value)
+    except ValueError:
+        pass
+    if not day0:
+        raise ValueError(f"epoch {value!r} is a date, but this schedule has no calendar day 0")
+    import pandas as pd
+    return (pd.Timestamp(value) - pd.Timestamp(day0)).total_seconds() / 86400.0
 
 
 # --------------------------------------------------------------------------
@@ -314,6 +443,9 @@ def infer_schedule(
     duration_scale: float = 1.0,
     ifc_path: Optional[str] = None,
     progress: Optional[bool] = None,
+    table: Optional[Dict[str, Tuple[float, float]]] = None,
+    day0: str = "",
+    unscheduled: str = "inferred",
 ) -> Schedule:
     """Build a schedule respecting support and storey order.
 
@@ -419,18 +551,13 @@ def infer_schedule(
 
     sched = Schedule(entries, "inferred", "support-respecting, inferred from geometry")
 
-    if ifc_path:
+    if table:
+        apply_dates(sched, table, "table", unscheduled)
+        sched.day0 = day0
+    elif ifc_path:
         dates = read_ifc_schedule(ifc_path)
         if dates:
-            hit = 0
-            for e in entries:
-                if e.global_id in dates:
-                    e.start_day, e.finish_day = dates[e.global_id]
-                    e.duration_days = e.finish_day - e.start_day
-                    e.source = "ifc"
-                    hit += 1
-            sched.source = "ifc" if hit == len(entries) else "ifc+inferred"
-            sched.note = f"{hit}/{len(entries)} elements had IfcTask dates"
+            apply_dates(sched, dates, "ifc", unscheduled)
     return sched
 
 
@@ -450,6 +577,7 @@ def write_schedule(schedule: Schedule, path: str) -> str:
             {
                 "source": schedule.source,
                 "note": schedule.note,
+                "day0": schedule.day0,
                 "duration_days": schedule.duration_days,
                 "n_elements": len(schedule.entries),
             },
@@ -481,7 +609,12 @@ def load_schedule(path: str) -> Schedule:
                     source=row.get("source", "inferred"),
                 )
             )
-    return Schedule(entries)
+    meta_path = os.path.splitext(path)[0] + ".json"
+    meta = {}
+    if os.path.exists(meta_path):
+        with open(meta_path) as fh:
+            meta = json.load(fh)
+    return Schedule(entries, meta.get("source", "loaded"), meta.get("note", ""), meta.get("day0", ""))
 
 
 def elements_at(schedule: Schedule, day: float) -> List[ScheduleEntry]:
@@ -490,7 +623,8 @@ def elements_at(schedule: Schedule, day: float) -> List[ScheduleEntry]:
     Strictly ``finish_day <= day``: an element in progress is not present.
     Partial construction is out of scope, so "started" is not "there".
     """
-    return [e for e in schedule.entries if e.finish_day <= day]
+    # 1e-6 day (~0.1 s): epoch days are rounded to 6 decimals (epoch_days), dates are not
+    return [e for e in schedule.entries if e.finish_day <= day + 1e-6]
 
 
 def write_epoch(
@@ -507,26 +641,36 @@ def write_epoch(
     ``global_id``. Join across epochs on the latter two: ``part_id``
     necessarily renumbers when elements are missing.
     """
+    resolved = resolve_parts(parts_dir)
     present = elements_at(schedule, day)
+    # An entry without a mesh in parts_dir cannot be in the scene. Keeping it would also put it in
+    # links.csv and shift every later part_id away from the hitObjectId HELIOS++ reports.
+    missing = [e.filename for e in present if e.filename not in resolved]
+    if missing:
+        print(f"epoch day {day:g}: {len(missing)} scheduled element(s) have no mesh in "
+              f"{parts_dir} and are left out (first: {missing[0]})")
+        present = [e for e in present if e.filename in resolved]
     if not present:
         raise ValueError(
             f"nothing is complete by day {day:g}; the first element finishes on "
             f"day {min(e.finish_day for e in schedule.entries):g}"
         )
     os.makedirs(out_dir, exist_ok=True)
+    # A re-run into the same directory (another schedule, another day) must not leave the
+    # meshes of elements that are no longer present: scanning would put them in the scene.
+    keep = {e.filename for e in present}
+    for f in os.listdir(out_dir):
+        if f.lower().endswith(_MESH_EXT) and f not in keep:
+            os.remove(os.path.join(out_dir, f))
 
-    resolved = resolve_parts(parts_dir)
     with Progress(len(present), f"epoch day {day:g}", enabled=progress) as bar:
         for e in present:
-            src = resolved.get(e.filename)
-            if src:
-                shutil.copy(src, os.path.join(out_dir, e.filename))
+            shutil.copy(resolved[e.filename], os.path.join(out_dir, e.filename))
             bar.update(1)
 
     # elements.csv restricted to what is present, so every downstream stage
     # (deviations, planning, scanning) sees a self-consistent directory.
     master = sidecar(parts_dir, "elements.csv")
-    keep = {e.filename for e in present}
     if master:
         with open(master) as fh, open(
             os.path.join(out_dir, "elements.csv"), "w", newline=""
@@ -596,6 +740,71 @@ def check_precedence(schedule: Schedule) -> List[str]:
 # CLI
 # --------------------------------------------------------------------------
 
+def epoch_days(schedule: Schedule, at: Sequence[str] = (), every: Optional[float] = None,
+               start: Optional[str] = None, end: Optional[str] = None) -> List[float]:
+    """The epoch days asked for: explicit ``at`` values (days or dates) plus, with ``every``,
+    one epoch every N days from ``start`` (default: first finish) to ``end`` (default: last
+    finish), both included. Sorted, duplicates removed."""
+    days = [parse_day(v, schedule.day0) for v in at]
+    if every:
+        if every <= 0:
+            raise ValueError("--every must be > 0")
+        fin = [e.finish_day for e in schedule.entries if math.isfinite(e.finish_day)]
+        d = parse_day(start, schedule.day0) if start else min(fin)
+        stop = parse_day(end, schedule.day0) if end else max(fin)
+        while d <= stop + 1e-9:
+            days.append(d)
+            d += every
+        days.append(stop)   # always end on the completed state (the last finish)
+    return sorted(set(round(d, 6) for d in days))
+
+
+def add_schedule_args(p) -> None:
+    """Schedule-source options shared by ``schedule`` and ``series``."""
+    p.add_argument("--ifc", default=None,
+                   help="IFC file to read IfcTask dates from, if it has any")
+    p.add_argument("--table", default=None,
+                   help="project schedule table (.csv / .xlsx): one row per task, GlobalIds + dates")
+    p.add_argument("--sheet", default="Task Instances", help="Excel sheet of --table")
+    p.add_argument("--guid-col", default="Assembly_GUID",
+                   help="--table column with the GlobalId(s) of each task, several allowed (comma-"
+                        "separated). Must be the ids the meshes carry: Assembly_GUID for meshes "
+                        "exported with `ifc-to-ply --group-by assembly`, Parts_GUID for per-part meshes")
+    p.add_argument("--finish-col", default="Actual Finish Time",
+                   help="--table finish column (e.g. 'Planned Finish Time' for the planned programme)")
+    p.add_argument("--start-col", default="Planned Start Time", help="--table start column ('' = none)")
+    p.add_argument("--day0", default=None, help="calendar date of day 0 (default: earliest start)")
+    p.add_argument("--unscheduled", choices=["inferred", "never", "always"], default=None,
+                   help="elements the IFC/table schedule does not list: keep the geometric estimate, "
+                        "never build them, or have them from day 0. Default: never with --table "
+                        "(the geometric estimate has no calendar), inferred with --ifc")
+    p.add_argument("--at", action="append", default=None, metavar="DAY",
+                   help="epoch: a day number or, with a calendar schedule, a date; repeatable")
+    p.add_argument("--every", type=float, default=None, metavar="N",
+                   help="an epoch every N days (from --from to --to)")
+    p.add_argument("--from", dest="start", default=None, help="first --every epoch (day or date)")
+    p.add_argument("--to", dest="end", default=None, help="last --every epoch (day or date)")
+
+
+def build_or_load(a, parts_dir: str, progress: Optional[bool]) -> Schedule:
+    """The schedule from the parsed shared options: ``--load`` an existing one, else infer
+    (and overlay IFC or table dates)."""
+    if getattr(a, "load", None):
+        return load_schedule(a.load)
+    table, day0 = None, ""
+    if a.table:
+        table, day0 = read_table_schedule(a.table, a.guid_col, a.finish_col, a.start_col or None,
+                                          a.sheet, a.day0)
+    return infer_schedule(parts_dir, level_tol=a.level_tol, support_tol=a.support_tol,
+                          crew_size=a.crew_size, duration_scale=a.duration_scale, ifc_path=a.ifc,
+                          progress=progress, table=table, day0=day0,
+                          unscheduled=a.unscheduled or ("never" if a.table else "inferred"))
+
+
+def epoch_tag(day: float) -> str:
+    return f"day_{day:g}"
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     import argparse
 
@@ -606,47 +815,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("parts_dir")
     p.add_argument("-o", "--output", default=None,
                    help="schedule csv path (default: <parts_dir>/schedule.csv)")
-    p.add_argument("--ifc", default=None,
-                   help="IFC file to read IfcTask dates from, if it has any")
+    p.add_argument("--load", default=None,
+                   help="use this existing schedule.csv instead of building one (only epochs are written)")
     p.add_argument("--crew-size", type=int, default=6)
     p.add_argument("--duration-scale", type=float, default=1.0)
     p.add_argument("--level-tol", type=float, default=1.5)
     p.add_argument("--support-tol", type=float, default=0.35)
-    p.add_argument("--at", type=float, action="append", default=None,
-                   metavar="DAY", help="also write an epoch directory for this "
-                                       "day; repeatable")
+    add_schedule_args(p)
     p.add_argument("--epoch-dir", default="epochs",
-                   help="where --at writes its directories")
+                   help="where epochs are written")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--progress", dest="progress", action="store_true", default=None)
     g.add_argument("-q", "--quiet", dest="progress", action="store_false")
     a = p.parse_args(argv)
 
-    sched = infer_schedule(
-        a.parts_dir,
-        level_tol=a.level_tol,
-        support_tol=a.support_tol,
-        crew_size=a.crew_size,
-        duration_scale=a.duration_scale,
-        ifc_path=a.ifc,
-        progress=a.progress,
-    )
-    out = a.output or os.path.join(a.parts_dir, "schedule.csv")
-    write_schedule(sched, out)
+    sched = build_or_load(a, a.parts_dir, a.progress)
+    if not a.load:
+        out = a.output or os.path.join(a.parts_dir, "schedule.csv")
+        write_schedule(sched, out)
     print(sched.summary())
     if sched.note:
         print(f"  {sched.note}")
+    if sched.day0:
+        print(f"  day 0 = {sched.day0}")
     problems = check_precedence(sched)
     print(
         f"  support precedence: {'OK' if not problems else str(len(problems)) + ' VIOLATIONS'}"
     )
     for msg in problems[:5]:
         print(f"    {msg}")
-    print(f"wrote {out}")
+    if not a.load:
+        print(f"wrote {out}")
 
-    for day in a.at or []:
-        d = os.path.join(a.epoch_dir, f"day_{day:g}")
-        info = write_epoch(a.parts_dir, sched, day, d, progress=a.progress)
+    for day in epoch_days(sched, a.at or [], a.every, a.start, a.end):
+        d = os.path.join(a.epoch_dir, epoch_tag(day))
+        try:
+            info = write_epoch(a.parts_dir, sched, day, d, progress=a.progress)
+        except ValueError as exc:   # nothing built yet at that day
+            print(f"epoch day {day:g}: skipped ({exc})")
+            continue
         print(
             f"epoch day {day:g}: {info['present']}/{info['total']} elements "
             f"({info['fraction'] * 100:.1f}%) -> {d}"
