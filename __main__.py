@@ -39,6 +39,7 @@ _COMMANDS = {
     "series": ("series", "scan a building part-built at several schedule dates (+ absent sets)"),
     "plan": ("planning", "compute scan positions (viewpoint planning)"),
     "scan": ("scanning", "plan/run a HELIOS++ TLS campaign over extracted meshes"),
+    "e57": ("e57", "convert E57 real scans (per-scan poses) to PLY + a stations file"),
     "benchmark": ("benchmark", "score a detection method against the ground truth"),
     "decoys": ("decoys", "make absent (decoy) design elements to measure false detections"),
     "clutter": ("clutter", "generate site clutter (stacks, equipment, scaffolds) as --context-dir"),
