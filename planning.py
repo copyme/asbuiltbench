@@ -141,6 +141,28 @@ def _sample_face(
     return np.vstack(pts), np.vstack(nrms), np.concatenate(wts)
 
 
+def _lattice_face(p: np.ndarray, step: float) -> np.ndarray:
+    """Points on a polygon on a regular barycentric lattice, at most ``step`` apart.
+
+    For voxelising. Random samples at a fixed density miss a voxel now and
+    then (at 4 per voxel face, about 2% of them), and each miss is a hole a
+    ray or a flood fill passes through: rays leak through walls and closed
+    rooms leak to the outside. A lattice finer than a third of a voxel
+    leaves no such hole.
+    """
+    out: List[np.ndarray] = []
+    for a, b, c in _fan(range(len(p))):
+        e1, e2 = p[b] - p[a], p[c] - p[a]
+        longest = max(np.linalg.norm(e1), np.linalg.norm(e2), np.linalg.norm(p[c] - p[b]))
+        n = max(1, int(math.ceil(longest / step)))
+        i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
+        keep = (i + j) <= n
+        u = (i[keep] / n)[:, None]
+        v = (j[keep] / n)[:, None]
+        out.append(p[a] + u * e1 + v * e2)
+    return np.vstack(out) if out else np.empty((0, 3))
+
+
 @dataclass
 class PlanningTargets:
     """Surface samples that a scan plan has to cover."""
@@ -242,6 +264,34 @@ class Occupancy:
     grid: np.ndarray  # (nx, ny, nz) bool
     origin: np.ndarray  # world position of voxel (0,0,0) corner
     voxel: float
+    n_filled: int = 0  # voxels added by filling closed solids
+
+    def placement_at(self, pts: np.ndarray, interior: Optional[np.ndarray] = None) -> List[str]:
+        """'indoor' / 'outdoor' at each point itself (3-D, at its own z).
+
+        A point whose voxel is occupied (within one voxel of a surface) takes
+        the label of the free voxels around it: indoor if any of its 26
+        neighbours is interior. Whether it is *inside* an element is a
+        separate question, answered by :class:`solids.SolidIndex`.
+        """
+        if interior is None:
+            interior = self.interior_mask()
+        pts = np.atleast_2d(np.asarray(pts, dtype=float))
+        idx = self.index_of(pts)
+        shape = np.array(self.grid.shape)
+        out = []
+        for i in idx:
+            if not np.all((i >= 0) & (i < shape)):
+                out.append("outdoor")
+                continue
+            if not self.grid[tuple(i)]:
+                out.append("indoor" if interior[tuple(i)] else "outdoor")
+                continue
+            a = np.maximum(i - 1, 0)
+            b = np.minimum(i + 2, shape)
+            nb = interior[a[0]:b[0], a[1]:b[1], a[2]:b[2]]
+            out.append("indoor" if nb.any() else "outdoor")
+        return out
 
     def index_of(self, pts: np.ndarray) -> np.ndarray:
         return np.floor((pts - self.origin) / self.voxel).astype(np.int64)
@@ -307,18 +357,32 @@ def build_occupancy(
     pad: float = 1.0,
     seed: int = 0,
     progress: Optional[bool] = None,
+    fill_solids: bool = True,
+    extra_dirs: Sequence[str] = (),
 ) -> Occupancy:
     """Voxelise every scenepart. Coverage classes are irrelevant here:
-    a handrail that nobody needs to scan still blocks the beam."""
-    rng = np.random.default_rng(seed)
-    parts = resolve_parts(parts_dir)
-    files = sorted(parts)
+    a handrail that nobody needs to scan still blocks the beam.
+
+    With ``fill_solids`` (default) the inside of every closed element is
+    marked occupied too, not only its surface. Without it a solid thicker
+    than twice the clearance radius (a footing, a pile cap, a thick slab)
+    is free space inside, the clearance test passes there, and the 3-D
+    flood fill labels that pocket "interior": a viewpoint could be planned
+    inside the concrete.
+
+    ``extra_dirs`` adds context geometry (``--context-dir``): it occludes
+    and can be stood on, but is never a coverage target.
+    """
+    files = []
+    for d in [parts_dir, *extra_dirs]:
+        parts = resolve_parts(d)
+        files += [parts[n] for n in sorted(parts)]
     meshes = []
     lo = np.full(3, np.inf)
     hi = np.full(3, -np.inf)
     with Progress(len(files), "reading scene", enabled=progress) as bar:
-        for name in files:
-            verts, faces = read_mesh(parts[name])
+        for path in files:
+            verts, faces = read_mesh(path)
             bar.update(1)
             if len(verts) == 0:
                 continue
@@ -332,20 +396,61 @@ def build_occupancy(
     dims = np.ceil((hi + pad - origin) / voxel).astype(int) + 1
     grid = np.zeros(tuple(dims), dtype=bool)
 
-    # Sample densely enough that no voxel a face passes through is missed:
-    # a sample every (voxel/2)^2 of area leaves no gap at this resolution.
-    per_area = (voxel * 0.5) ** 2
+    # Sample on a lattice finer than a third of a voxel, so no voxel a face
+    # passes through is missed (random samples left ~2% holes; see
+    # _lattice_face).
+    step = voxel / 3.0
+    n_filled = 0
     with Progress(len(meshes), "voxelising", enabled=progress) as bar:
         for verts, faces in meshes:
             bar.update(1)
+            hits = []
             for face in faces:
-                p, _, _ = _sample_face(verts[list(face)], per_area, rng)
+                if len(face) < 3:
+                    continue
+                p = _lattice_face(verts[list(face)], step)
                 if not len(p):
                     continue
                 idx = np.floor((p - origin) / voxel).astype(np.int64)
                 np.clip(idx, 0, dims - 1, out=idx)
                 grid[idx[:, 0], idx[:, 1], idx[:, 2]] = True
-    return Occupancy(grid, origin, voxel)
+                hits.append(idx)
+            if fill_solids and hits:
+                n_filled += _fill_solid(grid, np.vstack(hits), verts, faces, origin, voxel)
+    return Occupancy(grid, origin, voxel, n_filled)
+
+
+def _fill_solid(grid, hits, verts, faces, origin, voxel) -> int:
+    """Mark the voxels inside one closed mesh; returns how many were added.
+
+    Candidates are the voxels enclosed by this mesh's own surface voxels (a
+    hole fill on its local grid, cheap); each is then confirmed by the
+    winding-number test at its centre, so a mesh that encloses space without
+    being solid there adds nothing. A mesh under three voxels thick has no
+    enclosed voxel and is skipped outright, which is most of a building.
+    """
+    from scipy import ndimage
+
+    from .ambiguity import _triangles, _winding
+    from .solids import INSIDE_THRESHOLD
+
+    a = hits.min(axis=0)
+    b = hits.max(axis=0)
+    if np.any(b - a < 2):
+        return 0
+    local = np.zeros(tuple(b - a + 1), dtype=bool)
+    h = hits - a
+    local[h[:, 0], h[:, 1], h[:, 2]] = True
+    cand = ndimage.binary_fill_holes(local) & ~local
+    if not cand.any():
+        return 0
+    ci = np.argwhere(cand) + a
+    centres = origin + (ci + 0.5) * voxel
+    w = _winding(_triangles(np.asarray(verts, dtype=float), faces), centres)
+    ci = ci[w > INSIDE_THRESHOLD]
+    new = ~grid[ci[:, 0], ci[:, 1], ci[:, 2]]
+    grid[ci[:, 0], ci[:, 1], ci[:, 2]] = True
+    return int(new.sum())
 
 
 # --------------------------------------------------------------------------
@@ -363,6 +468,8 @@ def generate_candidates(
     outdoor_margin: float = 5.0,
     footprint=None,
     progress: Optional[bool] = None,
+    solids=None,
+    stats: Optional[Dict[str, int]] = None,
 ) -> Tuple[np.ndarray, List[str]]:
     """Grid of standable positions, indoors and (optionally) around the scene.
 
@@ -373,6 +480,9 @@ def generate_candidates(
     device and the surfaces, enforced against the occupancy grid.
     ``headroom`` is how much free space a surface needs above it to count
     as standable, which is what separates a floor from the top of a desk.
+
+    ``solids`` (a :class:`solids.SolidIndex`) rejects candidates that lie
+    inside an element; ``stats['inside_solid']`` counts them.
 
     Returns candidate positions and their placement labels, so
     :mod:`scanning` can apply the right preset to each.
@@ -455,6 +565,11 @@ def generate_candidates(
         for off in offs:
             blocked |= occupancy.occupied_at(p + off)
         good = p[~blocked]
+        if solids is not None and len(good):
+            ins = solids.inside(good)
+            if stats is not None:
+                stats["inside_solid"] = stats.get("inside_solid", 0) + int(ins.sum())
+            good = good[~ins]
         kinds = occupancy.classify(good, interior)
         if not outdoor_ring:
             keep = [i for i, k in enumerate(kinds) if k == "indoor"]
@@ -880,23 +995,32 @@ def plan_scan_positions(
     basis: str = "reachable",
     seed: int = 0,
     progress: Optional[bool] = None,
+    context_dirs: Sequence[str] = (),
 ) -> ScanPlan:
     """Plan a minimal set of scan positions covering ``target_fraction``.
 
     ``min_overlap_m2`` is the paper's minimum projected overlap area
     (Table 1) used for the registration connectivity check.
+
+    ``context_dirs`` (architecture, services, clutter) occlude and are
+    checked for stations inside them, but coverage targets come from
+    ``parts_dir`` only.
     """
     import time
 
     t0 = time.monotonic()
     bar = Progress(None, enabled=progress)
 
+    from .solids import SolidIndex
+
     fp = build_footprint(parts_dir, progress=progress)
-    occ = build_occupancy(parts_dir, voxel=voxel, seed=seed, progress=progress)
+    occ = build_occupancy(parts_dir, voxel=voxel, seed=seed, progress=progress,
+                          extra_dirs=context_dirs)
     bar.note(
         f"occupancy {occ.grid.shape} at {voxel} m, "
-        f"{occ.grid.sum()} occupied voxels"
+        f"{occ.grid.sum()} occupied voxels ({occ.n_filled} inside solids)"
     )
+    solids = SolidIndex.from_parts(parts_dir, progress=progress, extra_dirs=context_dirs)
 
     targets = build_targets(
         parts_dir, coverage_classes, sample_area, max_targets, seed, progress
@@ -906,13 +1030,16 @@ def plan_scan_positions(
         f"of {len(targets.files)} elements"
     )
 
+    cstats: Dict[str, int] = {}
     cands, labels = generate_candidates(
         parts_dir, occ, spacing, heights, min_clearance, headroom,
         outdoor_ring, outdoor_margin, footprint=fp, progress=progress,
+        solids=solids, stats=cstats,
     )
     bar.note(
         f"{len(cands)} candidate viewpoints "
-        f"({labels.count('indoor')} indoor, {labels.count('outdoor')} outdoor)"
+        f"({labels.count('indoor')} indoor, {labels.count('outdoor')} outdoor; "
+        f"{cstats.get('inside_solid', 0)} rejected inside solids)"
     )
 
     # Visibility is computed per placement type, because indoor and outdoor
@@ -969,6 +1096,7 @@ def plan_scan_positions(
             x=float(cands[c][0]),
             y=float(cands[c][1]),
             z=float(cands[c][2]),
+            placement=labels[c],
         )
         for i, c in enumerate(chosen)
     ]
@@ -1018,14 +1146,18 @@ def plan_scan_positions(
 
 
 def write_positions_file(plan: ScanPlan, path: str) -> str:
-    """Write the plan in the ``name x y z`` format the scan CLI reads."""
+    """Write the plan in the ``name x y z placement`` format the scan CLI reads.
+
+    The 5th column is the indoor/outdoor decision ``plan`` made (the same
+    one that named the station), so ``scan`` applies the matching preset
+    instead of re-deciding it."""
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
     with open(path, "w") as fh:
         for line in plan.summary().split("\n"):
             fh.write(f"# {line}\n")
-        fh.write("#\n# name x y z\n")
+        fh.write("#\n# name x y z placement\n")
         for p in plan.positions:
-            fh.write(f"{p.name} {p.x:.3f} {p.y:.3f} {p.z:.3f}\n")
+            fh.write(f"{p.name} {p.x:.3f} {p.y:.3f} {p.z:.3f} {p.placement}\n")
     return path
 
 
@@ -1065,6 +1197,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--algorithm", choices=["greedy", "oscillating"],
                    default="oscillating")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--context-dir", action="append", default=[], metavar="DIR",
+                   help="extra sceneparts that occlude (architecture, services, clutter) "
+                        "but are not coverage targets; repeatable")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--progress", dest="progress", action="store_true", default=None)
     g.add_argument("-q", "--quiet", dest="progress", action="store_false")
@@ -1090,6 +1225,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             algorithm=a.algorithm,
             seed=a.seed,
             progress=a.progress,
+            context_dirs=a.context_dir,
         )
     except KeyboardInterrupt as exc:
         import sys

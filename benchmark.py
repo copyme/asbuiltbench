@@ -75,6 +75,13 @@ __all__ = [
 ]
 
 
+#: Point labels at or above this are context geometry (``scan --context-dir``): partitions,
+#: services, clutter. They are not in the ground truth, so never scored; in point IoU a context
+#: point claimed by a method is simply "not this element". Same value as scanning.CONTEXT_ID_BASE
+#: (repeated: this module is loaded as a standalone file).
+CONTEXT_ID_BASE = 1_000_000
+
+
 # --------------------------------------------------------------------------
 # Inputs
 # --------------------------------------------------------------------------
@@ -707,6 +714,136 @@ def _deviation_flagging_category(per, tol: Tolerances) -> CategoryScore:
                           "tn": tn, "threshold_m": tol.deviation_threshold_m})
 
 
+def _mesh_area(path: str) -> Optional[float]:
+    """Total surface area (m2) of a PLY (ascii / binary) or OBJ mesh; None if unreadable.
+
+    Self-contained on purpose: this module is loaded as a standalone file by other tools.
+    """
+    import struct
+
+    try:
+        if path.lower().endswith(".obj"):
+            V, F = [], []
+            with open(path) as fh:
+                for ln in fh:
+                    if ln.startswith("v "):
+                        V.append([float(x) for x in ln.split()[1:4]])
+                    elif ln.startswith("f "):
+                        F.append([int(t.split("/")[0]) - 1 for t in ln.split()[1:]])
+            V = np.asarray(V, dtype=float)
+        else:
+            with open(path, "rb") as fh:
+                header = []
+                while True:
+                    line = fh.readline()
+                    if not line:
+                        return None
+                    header.append(line.decode("ascii", "replace").strip())
+                    if header[-1] == "end_header":
+                        break
+                fmt = next((h.split()[1] for h in header if h.startswith("format")), "ascii")
+                elems, cur = [], None
+                for h in header:
+                    t = h.split()
+                    if t[:1] == ["element"]:
+                        cur = [t[1], int(t[2]), []]
+                        elems.append(cur)
+                    elif t[:1] == ["property"] and cur is not None:
+                        cur[2].append(t[1:])
+                np_map = {"double": "f8", "float64": "f8", "float": "f4", "float32": "f4",
+                          "uchar": "u1", "uint8": "u1", "char": "i1", "int8": "i1",
+                          "int": "i4", "int32": "i4", "uint": "u4", "uint32": "u4",
+                          "short": "i2", "int16": "i2", "ushort": "u2", "uint16": "u2"}
+                V, F = np.zeros((0, 3)), []
+                if fmt == "ascii":
+                    toks = fh.read().decode("ascii", "replace").split()
+                    i = 0
+                    vs: List[List[float]] = []
+                    for name, n, props in elems:
+                        for _ in range(n):
+                            row = []
+                            for pr in props:
+                                if pr[0] == "list":
+                                    k = int(toks[i]); i += 1
+                                    row.append([int(x) for x in toks[i:i + k]]); i += k
+                                else:
+                                    row.append(float(toks[i])); i += 1
+                            if name == "vertex":
+                                vs.append(row[:3])
+                            elif name == "face":
+                                F.append(row[0])
+                    V = np.asarray(vs, dtype=float)
+                else:
+                    end = "<" if fmt.startswith("binary_little") else ">"
+                    for name, n, props in elems:
+                        if all(pr[0] != "list" for pr in props):
+                            dt = np.dtype([(pr[-1], end + np_map[pr[0]]) for pr in props])
+                            rec = np.frombuffer(fh.read(dt.itemsize * n), dtype=dt, count=n)
+                            if name == "vertex":
+                                V = np.column_stack([rec["x"], rec["y"], rec["z"]]).astype(float)
+                        else:
+                            for _ in range(n):
+                                row = None
+                                for pr in props:
+                                    if pr[0] == "list":
+                                        cdt, idt = np_map[pr[1]], np_map[pr[2]]
+                                        k = int(np.frombuffer(fh.read(np.dtype(cdt).itemsize),
+                                                              dtype=end + cdt)[0])
+                                        row = np.frombuffer(fh.read(np.dtype(idt).itemsize * k),
+                                                            dtype=end + idt).astype(int)
+                                    else:
+                                        fh.read(np.dtype(np_map[pr[0]]).itemsize)
+                                if name == "face" and row is not None:
+                                    F.append(list(row))
+    except (OSError, ValueError, KeyError, IndexError, struct.error):
+        return None
+    if not len(V) or not F:
+        return None
+    area = 0.0
+    for f in F:
+        if len(f) < 3:
+            continue
+        P = V[f]
+        area += 0.5 * float(np.linalg.norm(np.cross(P[1:-1] - P[0], P[2:] - P[0]).sum(axis=0)))
+    return area
+
+
+def _design_mesh_path(row: Dict[str, str], design_dir: Optional[str]) -> Optional[str]:
+    if design_dir:
+        stem = _stem(row.get("file", ""))
+        for ext in (".ply", ".obj"):
+            q = os.path.join(design_dir, stem + ext)
+            if os.path.exists(q):
+                return q
+    for k in ("as_designed_path", "as_built_path"):
+        q = str(row.get(k, "") or "").strip()
+        if q and os.path.exists(q):
+            return q
+    return None
+
+
+def _floor_stats(per, decoy_recs, unmatched_claimed: int, passes) -> Dict[str, float]:
+    """Detection recall / precision / F1 over the scored elements that ``passes`` the floor.
+
+    Elements with points but below the floor are left out like out-of-scope ones: not in the
+    denominator, and a claim on one is neither credited nor counted false. False detections are
+    the main score's (claims on elements with no points, on elements not in the ground truth,
+    on decoys), so the floor moves recall only.
+    """
+    decoys_claimed = sum(1 for d in decoy_recs if d["reported"] and d["claimed"])
+    sc = [r for r in per if r["scored"] and passes(r)]
+    below = [r for r in per if r["scored"] and not passes(r)]
+    tp = sum(1 for r in sc if r["detected"])
+    fn = len(sc) - tp
+    fp = (sum(1 for r in per if not r["scannable"] and r["detected"] and not r.get("ambiguous"))
+          + unmatched_claimed + decoys_claimed)
+    prec = tp / (tp + fp) if (tp + fp) else 0.0
+    rec_ = tp / (tp + fn) if (tp + fn) else 0.0
+    f1 = 2 * prec * rec_ / (prec + rec_) if (prec + rec_) else 0.0
+    return {"n": len(sc), "below": len(below), "tp": tp, "fn": fn, "fp": fp,
+            "precision": prec, "recall": rec_, "f1": f1}
+
+
 def benchmark(
     ground_truth_csv: str,
     detections: Sequence[DetectionRecord],
@@ -717,6 +854,9 @@ def benchmark(
     deviations_csv: Optional[str] = None,
     decoys_csv: Optional[str] = None,
     ambiguous_csv: Optional[str] = None,
+    report_floor: int = 200,
+    report_density_floor: Optional[float] = None,
+    design_dir: Optional[str] = None,
 ) -> BenchmarkResult:
     """Score ``detections`` against ``ground_truth_csv``.
 
@@ -726,6 +866,14 @@ def benchmark(
     rather than the method. ``decoys_csv`` lists absent elements (claims on them are false
     detections); ``ambiguous_csv`` lists elements no scan can separate (left out of recall, claims
     on them not counted as false).
+
+    ``report_floor`` changes no score: it adds a second headline, recall / precision / F1 over the
+    scored elements with at least that many simulated points (``*_at_floor`` in the detection
+    detail and in ``meta``), because elements with a handful of points are not observable by any
+    method. ``report_density_floor`` (points per m2 of design surface, opt-in) does the same on
+    area-normalised density, since 200 points on a column and on a slab are not equally
+    observable; the area is the design mesh's total surface (an upper bound on what is visible),
+    read from ``design_dir`` or the ground truth's as_designed_path.
     """
     tol = tol or Tolerances()
     gt_rows = _read_csv(ground_truth_csv)
@@ -748,6 +896,12 @@ def benchmark(
         n_points = next((npts[k] for k in keys if k in npts), None)
         per.append(_element_record(row, det, n_points, pivots.get(_stem(row.get("file", ""))),
                                    ambiguous, tol, min_points_for_scoring))
+        if report_density_floor is not None:
+            mp = _design_mesh_path(row, design_dir)
+            area = _mesh_area(mp) if mp else None
+            per[-1]["design_area_m2"] = round(area, 4) if area else ""
+            per[-1]["points_per_m2"] = (round(n_points / area, 3)
+                                        if area and n_points is not None else "")
     decoy_recs = _decoy_records(decoys_csv, by_key, unmatched)
     unmatched_claimed = sum(1 for k in unmatched if by_key[k].detected)
 
@@ -764,6 +918,26 @@ def benchmark(
                              tol.thickness_fail_mm, "mm", truth_key="truth_thickness_mm"),
         _deviation_flagging_category(per, tol),
     ]
+    # Second headline at a stated observability floor (adds outputs, changes no score).
+    have_points = bool(npts)
+    fl = _floor_stats(per, decoy_recs, unmatched_claimed,
+                      lambda r: (not isinstance(r["n_points"], (int, float)))
+                      or r["n_points"] >= report_floor)
+    floor_detail = {"report_floor_points": report_floor, "n_at_floor": fl["n"],
+                    "below_floor": fl["below"], "recall_at_floor": fl["recall"],
+                    "precision_at_floor": fl["precision"], "f1_at_floor": fl["f1"]}
+    if report_density_floor is not None:
+        fd = _floor_stats(per, decoy_recs, unmatched_claimed,
+                          lambda r: isinstance(r.get("points_per_m2"), float)
+                          and r["points_per_m2"] >= report_density_floor)
+        floor_detail.update({"report_density_floor": report_density_floor,
+                             "n_at_density_floor": fd["n"],
+                             "below_density_floor": fd["below"],
+                             "recall_at_density_floor": fd["recall"],
+                             "precision_at_density_floor": fd["precision"],
+                             "f1_at_density_floor": fd["f1"]})
+    if have_points:
+        cats[0].detail.update(floor_detail)
     weights = weights or dict(DEFAULT_WEIGHTS)
     det_detail = cats[0].detail
     runtimes = [r["runtime_s"] for r in per if isinstance(r.get("runtime_s"), float)]
@@ -778,7 +952,26 @@ def benchmark(
         "decoys": det_detail.get("decoys", 0),
         "decoys_claimed": det_detail.get("decoys_claimed", 0),
         "total_runtime_s": round(float(np.sum(runtimes)), 3) if runtimes else "",
+        "recall_all_with_points": det_detail.get("recall"),
+        "f1_all_with_points": det_detail.get("f1"),
     }
+    if have_points:
+        meta.update({
+            "report_floor_points": report_floor,
+            f"elements_at_floor_{report_floor}": fl["n"],
+            f"recall_at_floor_{report_floor}": round(fl["recall"], 4),
+            f"f1_at_floor_{report_floor}": round(fl["f1"], 4),
+        })
+        if report_density_floor is not None:
+            d = report_density_floor
+            meta.update({
+                "report_density_floor_pts_per_m2": d,
+                f"elements_at_density_floor_{d:g}": floor_detail["n_at_density_floor"],
+                f"recall_at_density_floor_{d:g}": round(floor_detail["recall_at_density_floor"], 4),
+                f"f1_at_density_floor_{d:g}": round(floor_detail["f1_at_density_floor"], 4),
+            })
+    else:
+        meta["report_floor_points"] = "n/a (no points-per-object file)"
     return BenchmarkResult(cats, per, _overall(cats, weights), meta, weights=weights, tol=tol,
                            decoys=decoy_recs)
 
@@ -806,7 +999,10 @@ def detectability_curve(
     count -- measured on a real run: 5.7% below 50 points rising to 68.8%
     above 5000 -- then the low bins are mostly unobservable geometry and the
     honest headline number comes from re-scoring with ``--min-points`` set
-    above the floor.
+    above the floor (or reading the ``--report-floor`` headline).
+
+    Only scored elements are binned (the detection category's population);
+    ``n_excluded`` counts the out-of-scope and ambiguous ones in each bin.
 
     Reporting the curve rather than hard-coding a threshold is deliberate:
     the right floor depends on the element size and the scan density, so it
@@ -816,10 +1012,13 @@ def detectability_curve(
     per = result.per_element
     rows: List[Dict[str, object]] = []
     for lo, hi in bins:
-        b = [r for r in per
-             if isinstance(r.get("n_points"), (int, float))
-             and lo <= r["n_points"] < hi]
-        if not b:
+        inbin = [r for r in per
+                 if isinstance(r.get("n_points"), (int, float))
+                 and lo <= r["n_points"] < hi]
+        # Same population as the detection category: out-of-scope and ambiguous elements are
+        # excluded from recall there, so they are excluded here too (and counted).
+        b = [r for r in inbin if r.get("scored", r["scannable"])]
+        if not inbin:
             continue
         det = sum(1 for r in b if r["detected"])
         rows.append({
@@ -827,7 +1026,8 @@ def detectability_curve(
             "n_points_max": "" if hi >= (1 << 61) else hi,
             "n_elements": len(b),
             "n_detected": det,
-            "recall": round(det / len(b), 4),
+            "recall": round(det / len(b), 4) if b else 0.0,
+            "n_excluded": len(inbin) - len(b),
         })
     return rows
 
@@ -862,7 +1062,9 @@ def class_breakdown(
         scannable = [r for r in items if r.get("scored", r["scannable"])]
         det = [r for r in scannable if r["detected"]]
         tp = len(det)
-        prec = tp / len(det) if det else 0.0   # within-class: no phantom rows
+        # No per-class precision: false claims (decoys, elements not in the ground truth) are
+        # not attributable to a class, so it would always read 1 and the F1 built on it would
+        # flatter every class. Recall is the per-class detection figure.
         recall = tp / len(scannable) if scannable else 0.0
 
         terr = [r["translation_error_m"] for r in det
@@ -890,11 +1092,7 @@ def class_breakdown(
             "n_with_points": len(scannable),
             "n_deviated": sum(1 for r in items if r["truth_deviated"]),
             "n_detected": tp,
-            "precision": round(prec, 4),
             "recall": round(recall, 4),
-            "detection_score": round(
-                100.0 * (2 * prec * recall / (prec + recall)) if (prec + recall) else 0.0, 1
-            ),
             "translation_mae_m": mean(terr),
             "translation_score": round(
                 100.0 * float(np.mean(_ramp(np.asarray(terr),
@@ -968,7 +1166,10 @@ def add_point_iou(
                         number of points, but the wrong ones.
     ``point_contamination`` fraction of claimed points that carry a *different*
                         element's label. Distinct from ``1 - precision``, which
-                        also counts points matching no label at all.
+                        also counts points matching no label at all. Context
+                        points (labels >= ``CONTEXT_ID_BASE``) count here too;
+                        ``point_context_share`` is the part of it that is
+                        context (partitions, services, clutter).
 
     ``top_contaminant`` names the element that donated the most wrong points.
     On elongated members surrounded by parallel faces this is usually the
@@ -1058,6 +1259,8 @@ def add_point_iou(
         rec["point_precision"] = float(tp / n_pred) if n_pred else None
         rec["point_ratio"] = float(n_pred / n_true) if n_true else None
         rec["point_contamination"] = float(len(wrong) / n_pred) if n_pred else None
+        rec["point_context_share"] = (float(np.count_nonzero(wrong >= CONTEXT_ID_BASE) / n_pred)
+                                      if n_pred else None)
         rec["point_truth_count"] = n_true
         rec["point_pred_count"] = n_pred
         rec["point_tp"] = tp
@@ -1068,6 +1271,7 @@ def add_point_iou(
             top = int(vals[int(np.argmax(counts))])
             rec["top_contaminant_id"] = top
             rec["top_contaminant_points"] = int(counts.max())
+            rec["top_contaminant_is_context"] = top >= CONTEXT_ID_BASE
     # FIX: the point_labelling category (and so the overall) was computed in benchmark(), before
     # any IoU existed, and was never updated -- it always read n/a. Recompute both here.
     tol = result.tol or Tolerances()
@@ -1316,6 +1520,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "are unobservable geometry, and counting them as misses "
                         "scores the scan plan rather than the method. Requires "
                         "--points-per-object.")
+    p.add_argument("--report-floor", type=int, default=200, metavar="N",
+                   help="also report recall / F1 over the scored elements with at least N "
+                        "simulated points (default 200), next to the all-with-points headline. "
+                        "Changes no score; needs --points-per-object")
+    p.add_argument("--report-density-floor", type=float, default=None, metavar="PTS_PER_M2",
+                   help="also report recall / F1 at a floor on points per m2 of design "
+                        "surface (opt-in; reads the design meshes)")
+    p.add_argument("--design-dir", default=None, metavar="DIR",
+                   help="as-designed meshes, for the design area behind "
+                        "--report-density-floor (default: the ground truth's as_designed_path)")
     p.add_argument("--cloud-ids", choices=["master", "part"], default="master",
                    help="which id the merged cloud's object_id property holds; must "
                         "match the scan step's --id-field (default master)")
@@ -1360,7 +1574,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         p.error("--min-points needs --points-per-object to know the counts")
     res = benchmark(a.ground_truth, dets, a.points_per_object, tol,
                     min_points_for_scoring=a.min_points, deviations_csv=a.deviations,
-                    decoys_csv=a.decoys, ambiguous_csv=a.ambiguous)
+                    decoys_csv=a.decoys, ambiguous_csv=a.ambiguous,
+                    report_floor=a.report_floor, report_density_floor=a.report_density_floor,
+                    design_dir=a.design_dir)
     if a.merged_cloud:
         root = a.points_root
         if root is None:
@@ -1370,17 +1586,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(f"read {len(dets)} detection rows from {a.detections}")
     print(res.summary())
+    dd = {c.name: c for c in res.categories}["detection"].detail
+    if "recall_at_floor" in dd:
+        print(f"\nheadline recall / F1: all with points {dd['recall']:.3f} / {dd['f1']:.3f} "
+              f"(n={dd['tp'] + dd['fn']}); >= {a.report_floor} points "
+              f"{dd['recall_at_floor']:.3f} / {dd['f1_at_floor']:.3f} (n={dd['n_at_floor']})")
+        if "recall_at_density_floor" in dd:
+            print(f"                      >= {a.report_density_floor:g} points/m2 "
+                  f"{dd['recall_at_density_floor']:.3f} / {dd['f1_at_density_floor']:.3f} "
+                  f"(n={dd['n_at_density_floor']})")
     rows = class_breakdown(res, tol)
     if rows:
         print()
-        print(f"{'by IFC class':<26}{'n':>5}{'det':>7}{'transl':>8}{'skill':>7}"
+        print(f"{'by IFC class':<26}{'n':>5}{'recall':>7}{'transl':>8}{'skill':>7}"
               f"{'MAE m':>8}{'noise m':>9}")
         for r in rows:
             if not r["n_with_points"]:
                 continue
             f_ = lambda v, w, p=2: (f"{v:{w}.{p}f}" if isinstance(v, float) else " " * (w - 1) + "-")
             print(f"{r['ifc_class']:<26}{r['n_with_points']:>5}"
-                  f"{r['detection_score']:>7.1f}"
+                  f"{r['recall'] * 100:>6.1f}%"
                   f"{f_(r['translation_score'], 8, 1)}{f_(r['translation_skill'], 7)}"
                   f"{f_(r['translation_mae_m'], 8, 3)}"
                   f"{f_(r['noise_on_undeviated_m'], 9, 3)}")
@@ -1404,11 +1629,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     curve = detectability_curve(res)
     if curve:
         print()
-        print(f"{'points on element':<20}{'n':>7}{'detected':>10}{'recall':>9}")
+        print(f"{'points on element':<20}{'n':>7}{'detected':>10}{'recall':>9}{'excluded':>10}")
         for r in curve:
             rng = f"{r['n_points_min']}-{r['n_points_max'] or '+'}"
             print(f"{rng:<20}{r['n_elements']:>7}{r['n_detected']:>10}"
-                  f"{r['recall'] * 100:>8.1f}%")
+                  f"{r['recall'] * 100:>8.1f}%{r['n_excluded']:>10}")
         if len(curve) > 1 and curve[-1]["recall"] > 2 * max(
                 curve[0]["recall"], 1e-9):
             print("  recall rises steeply with point count: the sparse bins are "

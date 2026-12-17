@@ -83,6 +83,9 @@ __all__ = [
     "build_footprint",
     "ScanPosition",
     "ScanCampaign",
+    "StationInsideSolidError",
+    "CONTEXT_ID_BASE",
+    "read_context_table",
     "write_point_cloud_ply",
     "ground_truth_normals",
     "class_colours",
@@ -90,6 +93,10 @@ __all__ = [
 ]
 
 _MESH_EXT = (".ply", ".obj")
+
+#: Scene-part ids of context geometry (``--context-dir``) start here: far above any element's
+#: part or master id, so a context return can never be mistaken for an element.
+CONTEXT_ID_BASE = 1_000_000
 
 
 # --------------------------------------------------------------------------
@@ -700,6 +707,19 @@ def aiming_sector(
 # Campaign
 # --------------------------------------------------------------------------
 
+class StationInsideSolidError(ValueError):
+    """Scan positions that lie inside an element's solid."""
+
+    def __init__(self, bad):
+        self.bad = list(bad)
+        lines = [f"  {p.name} ({p.x:.3f}, {p.y:.3f}, {p.z:.3f}) inside {w}" for p, w in self.bad]
+        super().__init__(
+            f"{len(self.bad)} scan position(s) inside solid geometry; HELIOS++ would "
+            f"scan from inside the element (use --drop-invalid to remove them):\n"
+            + "\n".join(lines)
+        )
+
+
 @dataclass
 class ScanPosition:
     """One scan position, with its resolved placement and settings."""
@@ -766,6 +786,12 @@ class ScanCampaign:
         height -- HELIOS++'s stock tripod adds 1.5 m on top.
     scanner_height_m:
         Used only to fill in ``z`` for positions given without one.
+    context_dirs:
+        Extra sceneparts directories (architecture, services, site clutter)
+        that occlude and return points but are not in the ground truth.
+        Their parts get ids from :data:`CONTEXT_ID_BASE` up and are listed
+        in ``context.csv`` next to ``scene.xml``, not in ``links.csv`` /
+        ``ground_truth.csv``.
     outdoor_margin_m:
         The scene bbox is grown by this much in XY to define where outdoor
         positions are expected. Positions beyond it are warned about.
@@ -790,14 +816,33 @@ class ScanCampaign:
     density: str = "survey"
     progress: Optional[bool] = None
 
+    context_dirs: Sequence[str] = ()
+    reclassify: bool = False
+    drop_invalid: bool = False
+    check_solids: bool = True
+
     footprint: Optional[Footprint] = field(default=None, init=False)
+    dropped: List[ScanPosition] = field(default_factory=list, init=False)
+    n_reclassified: int = field(default=0, init=False)
     scene_path: Optional[str] = field(default=None, init=False)
     survey_path: Optional[str] = field(default=None, init=False)
     obj_dir: Optional[str] = field(default=None, init=False)
 
     # -- planning ---------------------------------------------------------
     def plan(self) -> List[ScanPosition]:
-        """Classify every position and attach validated scan settings."""
+        """Resolve every position's placement and attach validated scan settings.
+
+        The placement (indoor/outdoor) comes from one 3-D decision, made at
+        the station's own z: the 5th column of ``positions.txt`` written by
+        ``plan``, or, when that is missing (hand-written positions) or
+        ``reclassify`` is set, :meth:`planning.Occupancy.placement_at` on an
+        occupancy built once here. The XY footprint is still used, but only
+        for the outdoor aiming sector and the bbox warnings.
+
+        A station inside an element (winding number, :mod:`solids`) raises
+        :class:`StationInsideSolidError`, or is removed with
+        ``drop_invalid`` (listed in :attr:`dropped`).
+        """
         self.footprint = build_footprint(
             self.sceneparts_dir,
             cell_size=self.cell_size,
@@ -814,15 +859,41 @@ class ScanCampaign:
         indoor.validate(strict=self.strict)
         outdoor_base.validate(strict=self.strict)
 
-        for pos in self.positions:
-            kind = fp.classify(pos.x, pos.y)
-            if kind == "occupied":
+        positions = list(self.positions)
+        if self.check_solids and positions:
+            from .solids import SolidIndex
+
+            idx = SolidIndex.from_parts(self.sceneparts_dir, progress=self.progress,
+                                        extra_dirs=self.context_dirs)
+            where = idx.containing(np.array([[p.x, p.y, p.z] for p in positions]))
+            bad = [(p, w) for p, w in zip(positions, where) if w]
+            if bad and not self.drop_invalid:
+                raise StationInsideSolidError(bad)
+            for p, w in bad:
+                p.warnings.append(f"inside solid {w}; dropped")
+            self.dropped = [p for p, _ in bad]
+            positions = [p for p, w in zip(positions, where) if not w]
+            self.positions = positions
+
+        todo = [p for p in positions if self.reclassify or p.placement not in ("indoor", "outdoor")]
+        if todo:
+            from .planning import build_occupancy
+
+            occ = build_occupancy(self.sceneparts_dir, progress=self.progress,
+                                  extra_dirs=self.context_dirs)
+            kinds = occ.placement_at(np.array([[p.x, p.y, p.z] for p in todo]))
+            for p, k in zip(todo, kinds):
+                p.placement = k
+            self.n_reclassified = len(todo)
+
+        for pos in positions:
+            kind = pos.placement
+            prefix = pos.name.split("_", 1)[0]
+            if prefix in ("indoor", "outdoor") and prefix != kind:
                 pos.warnings.append(
-                    "position falls inside solid geometry (a wall or slab); "
-                    "HELIOS++ will scan from inside the element"
+                    f"name says {prefix} but the 3-D placement at z={pos.z:g} is "
+                    f"{kind}; scanned with the {kind} preset"
                 )
-                kind = "indoor"
-            pos.placement = kind
 
             if kind == "indoor":
                 pos.settings = (
@@ -833,7 +904,7 @@ class ScanCampaign:
                 if not (fp.z_min <= pos.z <= fp.z_max):
                     pos.warnings.append(
                         f"z={pos.z:g} is outside the building's height range "
-                        f"[{fp.z_min:.2f}, {fp.z_max:.2f}] yet the XY is enclosed"
+                        f"[{fp.z_min:.2f}, {fp.z_max:.2f}] yet it is placed indoor"
                     )
             else:
                 s = (
@@ -855,7 +926,7 @@ class ScanCampaign:
                         f"are unlikely to be met"
                     )
             pos.settings.validate(strict=self.strict)
-        return list(self.positions)
+        return list(positions)
 
     def estimated_output_bytes(self, fmt: str = "xyz") -> int:
         """Total output size for the planned campaign.
@@ -923,7 +994,26 @@ class ScanCampaign:
                 "            </filter>",
                 "        </part>",
             ]
+        ctx_rows = self._prepare_context(objs)
+        for r in ctx_rows:
+            lines += [
+                f'        <part id="{r["context_id"]}">',
+                '            <filter type="objloader">',
+                f'                <param type="string" key="filepath" value="{r["scene_file"]}" />',
+                '                <param type="string" key="up" value="z" />',
+                "            </filter>",
+                "        </part>",
+            ]
         lines += ["    </scene>", "</document>", ""]
+
+        ctx_csv = os.path.join(scene_dir, "context.csv")
+        if ctx_rows:
+            with open(ctx_csv, "w", newline="") as fh:
+                wr = csv.DictWriter(fh, fieldnames=list(ctx_rows[0]))
+                wr.writeheader()
+                wr.writerows(ctx_rows)
+        elif os.path.exists(ctx_csv):
+            os.remove(ctx_csv)
 
         self.scene_path = os.path.join(scene_dir, "scene.xml")
         with open(self.scene_path, "w") as fh:
@@ -979,6 +1069,51 @@ class ScanCampaign:
         except Exception:  # pragma: no cover - never block scene writing
             pass
         return self.scene_path
+
+    def _prepare_context(self, element_objs: Sequence[str]) -> List[Dict[str, object]]:
+        """Convert every context dir to OBJ under ``sceneparts/<job>/context/<k>/``.
+
+        Returns one row per context part: ``context_id`` (from
+        :data:`CONTEXT_ID_BASE`, in dir then sorted-filename order), the
+        scene-relative OBJ path, the source mesh and its identity from the
+        dir's ``elements.csv`` when present.
+        """
+        root = os.path.join(self.obj_dir, "context")
+        if os.path.isdir(root):
+            shutil.rmtree(root)  # stale parts from an earlier run would be picked up
+        rows: List[Dict[str, object]] = []
+        clash = set(element_objs)
+        for k, cdir in enumerate(self.context_dirs):
+            dest = os.path.join(root, f"{k:02d}")
+            prepare_sceneparts(cdir, dest, self.progress)
+            ident: Dict[str, Dict[str, str]] = {}
+            el = sidecar(cdir, "elements.csv")
+            if el:
+                with open(el) as fh:
+                    for row in csv.DictReader(fh):
+                        ident[os.path.splitext(row.get("filename", ""))[0]] = row
+            src = resolve_parts(cdir)
+            src_by_stem = {os.path.splitext(n)[0]: pth for n, pth in src.items()}
+            for name in sorted(f for f in os.listdir(dest) if f.endswith(".obj")):
+                stem = os.path.splitext(name)[0]
+                if name in clash:
+                    raise ValueError(
+                        f"context part {name} (from {cdir}) has the same name as an element "
+                        f"being detected; the same geometry would be in the scene twice"
+                    )
+                meta = ident.get(stem, {})
+                rows.append({
+                    "context_id": CONTEXT_ID_BASE + len(rows),
+                    "file": name,
+                    "global_id": meta.get("global_id", ""),
+                    "ifc_class": meta.get("ifc_class", ""),
+                    "name": meta.get("name", ""),
+                    "source_dir": os.path.abspath(cdir),
+                    "mesh_path": src_by_stem.get(stem, ""),
+                    "scene_file": os.path.join("data", "sceneparts", self.job_name, "context",
+                                               f"{k:02d}", name).replace(os.sep, "/"),
+                })
+        return rows
 
     def write_survey(self) -> str:
         """Write ``survey.xml`` with one ``<leg>`` per planned position."""
@@ -1150,6 +1285,12 @@ class ScanCampaign:
                         out[key] = row["as_built_path"]
         return out
 
+    def _context_map(self) -> Dict[int, Dict[str, str]]:
+        """``context_id -> row`` of this scene's ``context.csv`` (empty without context)."""
+        if not self.scene_path:
+            return {}
+        return read_context_table(os.path.join(os.path.dirname(self.scene_path), "context.csv"))
+
     def _id_map(self) -> Tuple[Dict[int, int], Dict[int, str]]:
         """``part_id -> master_id`` and ``part_id -> global_id`` for this scene."""
         links = os.path.join(
@@ -1248,9 +1389,14 @@ class ScanCampaign:
             )
 
         to_master, to_gid = self._id_map()
+        ctx = self._context_map()
         mesh_of = self._mesh_paths(id_field) if normals else {}
         class_of = self._class_map(id_field) if colour else {}
-        known = set(to_master)
+        if normals:
+            mesh_of.update({c: r.get("mesh_path", "") for c, r in ctx.items() if r.get("mesh_path")})
+        if colour:
+            class_of.update({c: r.get("ifc_class", "") for c, r in ctx.items()})
+        known = set(to_master) | set(ctx)
         written: List[str] = []
         merged: List[np.ndarray] = []
         unknown: Dict[int, int] = {}
@@ -1268,12 +1414,14 @@ class ScanCampaign:
                     missing = np.unique(ids[~np.isin(ids, list(known))])
                     for m in missing.tolist():
                         unknown[int(m)] = unknown.get(int(m), 0) + int((ids == m).sum())
-                    if id_field == "master":
-                        lookup = np.full(max(known) + 1, -1, dtype=np.int64)
+                    if id_field == "master" and to_master:
+                        lookup = np.full(max(to_master) + 1, -1, dtype=np.int64)
                         for pid, mid in to_master.items():
                             lookup[pid] = mid
                         safe = (ids >= 0) & (ids < len(lookup))
                         mapped = np.where(safe, lookup[np.clip(ids, 0, len(lookup) - 1)], -1)
+                        # context ids are already stable: they pass through unchanged
+                        mapped = np.where(ids >= CONTEXT_ID_BASE, ids, mapped)
                         arr = arr.copy()
                         arr[:, 8] = mapped
 
@@ -1316,6 +1464,7 @@ class ScanCampaign:
                     f"merged {len(merged)} scan positions of survey {self.job_name}",
                     f"{len(allpts)} points",
                     f"object_id is the {id_field}_id; join with ground_truth.csv",
+                    f"object_id >= {CONTEXT_ID_BASE} is context (not scored); see context.csv",
                     "scan_position indexes the survey legs in order",
                 ],
             )
@@ -1328,7 +1477,23 @@ class ScanCampaign:
                         id_field, unknown,
                     )
                 )
+                if ctx:
+                    written.append(self._write_context_counts(dest_dir, allpts, ctx))
         return written
+
+    def _write_context_counts(self, dest_dir, allpts, ctx) -> str:
+        """``<job>_points_per_context.csv``: how much each context part returned."""
+        ids, counts = np.unique(allpts[:, 8].astype(np.int64), return_counts=True)
+        seen = dict(zip(ids.tolist(), counts.tolist()))
+        path = os.path.join(dest_dir, f"{self.job_name}_points_per_context.csv")
+        with open(path, "w", newline="") as fh:
+            wr = csv.writer(fh)
+            wr.writerow(["context_id", "file", "ifc_class", "source_dir", "n_points"])
+            for c in sorted(ctx):
+                r = ctx[c]
+                wr.writerow([c, r.get("file", ""), r.get("ifc_class", ""), r.get("source_dir", ""),
+                             seen.get(c, 0)])
+        return path
 
     def _write_collect_report(
         self, dest_dir, allpts, per_leg_counts, to_master, to_gid, id_field, unknown
@@ -1389,6 +1554,16 @@ class ScanCampaign:
                 f"and the reported ids are reconciled."
             )
         return path
+
+
+def read_context_table(path: str) -> Dict[int, Dict[str, str]]:
+    """``context_id -> row`` from a scene's ``context.csv``; empty if there is none."""
+    out: Dict[int, Dict[str, str]] = {}
+    if path and os.path.exists(path):
+        with open(path) as fh:
+            for row in csv.DictReader(fh):
+                out[int(row["context_id"])] = row
+    return out
 
 
 def _leg_comments(pos: Optional[ScanPosition], leg: str) -> List[str]:
@@ -1689,7 +1864,11 @@ def write_point_cloud_ply(
 # --------------------------------------------------------------------------
 
 def _read_positions(path: str, default_z: float) -> List[ScanPosition]:
-    """Read scan positions from a simple ``name x y [z]`` text file.
+    """Read scan positions from a simple ``name x y [z [placement]]`` text file.
+
+    The optional 5th column is the ``indoor``/``outdoor`` placement written
+    by ``plan``; files without it (older plans, hand-written positions)
+    still work and are classified by ``scan`` itself.
 
     Blank lines and ``#`` comments are ignored. This is deliberately not
     the ``spec.py`` format: that format carries per-leg scanner settings,
@@ -1707,7 +1886,13 @@ def _read_positions(path: str, default_z: float) -> List[ScanPosition]:
                     f"{path}:{lineno}: expected 'name x y [z]', got {line!r}"
                 )
             z = float(tok[3]) if len(tok) > 3 else default_z
-            out.append(ScanPosition(tok[0], float(tok[1]), float(tok[2]), z))
+            placement = tok[4].lower() if len(tok) > 4 else ""
+            if placement and placement not in ("indoor", "outdoor"):
+                raise ValueError(
+                    f"{path}:{lineno}: placement must be 'indoor' or 'outdoor', "
+                    f"got {tok[4]!r}"
+                )
+            out.append(ScanPosition(tok[0], float(tok[1]), float(tok[2]), z, placement))
     if not out:
         raise ValueError(f"{path} contains no scan positions")
     return out
@@ -1721,7 +1906,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="Simulate a FARO Focus TLS campaign over IFC-extracted meshes.",
     )
     p.add_argument("sceneparts_dir")
-    p.add_argument("positions", help="text file of 'name x y [z]' scan positions")
+    p.add_argument("positions", help="text file of 'name x y [z [placement]]' scan positions")
     p.add_argument("--workspace", default="helios_ws",
                    help="where scenes/surveys/sceneparts/output are assembled "
                         "(default: ./helios_ws). Not a HELIOS++ install.")
@@ -1762,6 +1947,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "Table 1 point-density requirement, coarser levels "
                         "trade it for far smaller output")
     p.add_argument("--ascii", action="store_true")
+    p.add_argument("--context-dir", action="append", default=[], metavar="DIR",
+                   help="extra sceneparts (architecture, services, clutter) that occlude and "
+                        f"return points but are not scored: ids >= {CONTEXT_ID_BASE}, listed in "
+                        "context.csv; repeatable")
+    p.add_argument("--drop-invalid", action="store_true",
+                   help="drop stations that lie inside an element instead of "
+                        "refusing the whole campaign")
+    p.add_argument("--reclassify", action="store_true",
+                   help="ignore the placement column of the positions file and "
+                        "re-decide indoor/outdoor in 3-D on this scene (e.g. a "
+                        "part-built epoch scanned from the full building's plan)")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--progress", dest="progress", action="store_true", default=None,
                    help="force progress output (default: on when stderr is a terminal)")
@@ -1782,8 +1978,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cell_size=a.cell_size,
         progress=a.progress,
         density=a.density,
+        reclassify=a.reclassify,
+        drop_invalid=a.drop_invalid,
+        context_dirs=a.context_dir,
     )
-    campaign.plan()
+    try:
+        campaign.plan()
+    except StationInsideSolidError as exc:
+        import sys
+
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if campaign.dropped:
+        print(f"dropped {len(campaign.dropped)} station(s) inside solid geometry:")
+        for pos in campaign.dropped:
+            print(f"  {pos.name:>12}  ! {pos.warnings[-1]}")
+    if campaign.n_reclassified:
+        print(f"placement decided in 3-D for {campaign.n_reclassified} station(s) "
+              f"(no placement column{' / --reclassify' if a.reclassify else ''})")
     print(f"scene z range {campaign.footprint.z_min:.2f}..{campaign.footprint.z_max:.2f} m, "
           f"footprint grid {campaign.footprint.occupied.shape} at {a.cell_size} m")
     for pos in campaign.positions:

@@ -119,6 +119,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--workspace", default="helios_ws")
     p.add_argument("--job-name", default="series")
     p.add_argument("--run", action="store_true", help="invoke HELIOS++ (default: write the surveys only)")
+    p.add_argument("--context-dir", action="append", default=[], metavar="DIR",
+                   help="context sceneparts (architecture, services, clutter) present at every "
+                        "epoch: they occlude and return points but are not scored; passed to "
+                        "plan and scan; repeatable. Not scheduled: give per-discipline dirs "
+                        "only for what really stands throughout")
     p.add_argument("--scan-args", default="", help="extra `scan` arguments, quoted (e.g. \"--density fast\")")
     p.add_argument("--copy", action="store_true", help="copy design meshes instead of symlinking")
     p.add_argument("-q", "--quiet", action="store_true", help="no progress output from plan/scan")
@@ -157,7 +162,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if a.replan:
             from . import planning as _planning
             pos = os.path.join(ep, "positions.txt")
-            rc = _planning.main([ep, "-o", pos] + (["-q"] if a.quiet else []) + shlex.split(a.plan_args))
+            ctx = [x for c in a.context_dir for x in ("--context-dir", c)]
+            rc = _planning.main([ep, "-o", pos] + ctx + (["-q"] if a.quiet else []) + shlex.split(a.plan_args))
             if rc:
                 return rc
         else:
@@ -166,7 +172,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from . import scanning as _scanning
         job = f"{a.job_name}_{tag}"
         rc = _scanning.main([ep, pos, "--workspace", a.workspace, "--job-name", job, "--id-field", "master"]
-                            + (["--run"] if a.run else []) + (["-q"] if a.quiet else []) + shlex.split(a.scan_args))
+                            + (["--run"] if a.run else []) + (["-q"] if a.quiet else [])
+                            # one positions file for every epoch: the placement it records is the
+                            # full building's, so decide indoor/outdoor again on this epoch's geometry
+                            + ([] if a.replan else ["--reclassify"])
+                            + [x for c in a.context_dir for x in ("--context-dir", c)]
+                            + shlex.split(a.scan_args))
         if rc:
             return rc
         date = ""

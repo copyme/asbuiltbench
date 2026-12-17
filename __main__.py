@@ -41,6 +41,7 @@ _COMMANDS = {
     "scan": ("scanning", "plan/run a HELIOS++ TLS campaign over extracted meshes"),
     "benchmark": ("benchmark", "score a detection method against the ground truth"),
     "decoys": ("decoys", "make absent (decoy) design elements to measure false detections"),
+    "clutter": ("clutter", "generate site clutter (stacks, equipment, scaffolds) as --context-dir"),
     "ambiguous": ("ambiguity", "mark design elements whose surface lies on other elements' faces"),
     "faro-table": ("faro", "print the FARO Focus resolution/point-density table"),
 }
