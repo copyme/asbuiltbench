@@ -139,19 +139,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sched = _schedule.build_or_load(a, a.parts_dir, not a.quiet)
     if not a.load:
         _schedule.write_schedule(sched, os.path.join(a.parts_dir, "schedule.csv"))
+    if not a.quiet:
+        _schedule.print_schedule_report(sched, a.precedence_tol_days)
     days = _schedule.epoch_days(sched, a.at or [], a.every, a.start, a.end)
     if not days:
         p.error("no epoch: give --at and/or --every")
+    # epochs named by date when the schedule has a calendar day 0 (2023-06-11), else day_<n>;
+    # the exact day number is kept in series.csv
+    tags = dict(zip(days, _schedule.epoch_tags(days, sched.day0)))
     for d in days:
         try:
-            _schedule.write_epoch(a.parts_dir, sched, d, os.path.join(epoch_root, _schedule.epoch_tag(d)),
+            _schedule.write_epoch(a.parts_dir, sched, d, os.path.join(epoch_root, tags[d]),
                                   progress=not a.quiet)
         except ValueError as err:      # nothing built yet at that date
             print(f"series: {err}")
 
     rows = []
     for d in days:
-        tag = _schedule.epoch_tag(d)
+        tag = tags[d]
         ep = os.path.join(epoch_root, tag)
         if not os.path.isdir(ep):
             print(f"series: no epoch directory {ep}; skipped")
@@ -184,11 +189,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if sched.day0:
             import datetime as _dt
             date = (_dt.datetime.fromisoformat(sched.day0) + _dt.timedelta(days=d)).date().isoformat()
-        rows.append({"day": f"{d:g}", "date": date, "built": n_b, "absent": n_a, "epoch_parts": ep,
+        rows.append({"day": repr(float(d)), "date": date, "built": n_b, "absent": n_a, "epoch_parts": ep,
                      "designed_built": os.path.join(out, "designed", tag),
                      "designed_absent": os.path.join(out, "absent", tag),
                      "positions": os.path.abspath(pos), "job": job,
-                     "scene_dir": os.path.join(os.path.abspath(a.workspace), "data", "scenes", job)})
+                     "scene_dir": os.path.join(os.path.abspath(a.workspace), "data", "scenes", job),
+                     "tag": tag})
         print(f"series: {tag}: {n_b} built, {n_a} not built yet (absent set), job {job}")
     with open(os.path.join(out, "series.csv"), "w", newline="") as fh:
         if rows:

@@ -83,6 +83,8 @@ __all__ = [
     "read_ifc_schedule",
     "read_table_schedule",
     "apply_dates",
+    "rule_matches",
+    "epoch_tags",
     "parse_day",
     "infer_schedule",
     "load_schedule",
@@ -146,6 +148,13 @@ class ScheduleEntry:
     duration_days: float
     supports: str = ""  # ';'-joined filenames this element bears on
     source: str = "inferred"
+    part_classes: str = ""  # ';'-joined IFC classes of an assembly's parts (ifc-to-ply --group-by assembly)
+
+    @property
+    def class_key(self) -> str:
+        """The class to report under: an assembly is named by what it is made of."""
+        pcs = [c for c in self.part_classes.split(";") if c]
+        return f"{self.ifc_class}({'+'.join(pcs)})" if pcs else (self.ifc_class or "?")
 
 
 @dataclass
@@ -154,6 +163,9 @@ class Schedule:
     source: str = "inferred"
     note: str = ""
     day0: str = ""  # ISO date of day 0 when the dates came from a calendar (table / IFC)
+    # what happened to the elements the external schedule does not list, per class key:
+    # rows {"class", "policy", "rule", "n"} (see apply_dates)
+    unscheduled_report: List[Dict[str, object]] = field(default_factory=list)
 
     @property
     def duration_days(self) -> float:
@@ -303,35 +315,67 @@ def read_table_schedule(
     return out, day0_iso
 
 
+_POLICIES = ("inferred", "never", "always")
+
+
+def rule_matches(e: "ScheduleEntry", pattern: str) -> bool:
+    """A per-class rule pattern: ``IfcFooting`` matches the element's own class or, for an
+    assembly, any of its part classes; ``name:SOKKELI*`` matches the element name (glob,
+    case-insensitive)."""
+    import fnmatch
+
+    if pattern.lower().startswith("name:"):
+        return fnmatch.fnmatch((e.name or "").lower(), pattern[5:].lower())
+    return pattern == e.ifc_class or pattern in [c for c in e.part_classes.split(";") if c]
+
+
 def apply_dates(sched: Schedule, dates: Dict[str, Tuple[float, float]], source: str,
-                unscheduled: str = "inferred") -> None:
+                unscheduled: str = "inferred",
+                class_rules: Sequence[Tuple[str, str]] = ()) -> None:
     """Overwrite entries' dates with external ones (IFC tasks, schedule table), by GlobalId.
 
     ``unscheduled`` decides elements the external schedule does not list:
       * ``inferred`` -- keep the geometric estimate (its day scale is NOT the calendar's:
         only sensible when nearly everything is listed);
       * ``never``    -- never built (absent from every epoch: finish = +inf);
-      * ``always``   -- already there at day 0 (e.g. existing structure).
+      * ``always``   -- already there at day 0 (e.g. existing structure, or substructure that
+        stands before erection starts: piles, footings, plinths).
+
+    ``class_rules`` are ``(pattern, policy)`` pairs tried in order before the global policy (see
+    :func:`rule_matches`), e.g. ``[("IfcFooting", "always"), ("IfcPile", "always")]``. What each
+    class got is recorded in ``sched.unscheduled_report``.
     """
+    for pol in [unscheduled] + [r[1] for r in class_rules]:
+        if pol not in _POLICIES:
+            raise ValueError(f"unscheduled must be inferred|never|always, got {pol!r}")
     hit = 0
+    tally: Dict[Tuple[str, str, str], int] = {}
     for e in sched.entries:
         if e.global_id in dates:
             e.start_day, e.finish_day = dates[e.global_id]
             e.duration_days = e.finish_day - e.start_day
             e.source = source
             hit += 1
-        elif unscheduled == "never":
+            continue
+        rule = next((r for r in class_rules if rule_matches(e, r[0])), None)
+        policy = rule[1] if rule else unscheduled
+        if policy == "never":
             e.start_day = e.finish_day = math.inf
             e.duration_days = 0.0
             e.source = "unscheduled"
-        elif unscheduled == "always":
+        elif policy == "always":
             e.start_day = e.finish_day = e.duration_days = 0.0
             e.source = "unscheduled"
-        elif unscheduled != "inferred":
-            raise ValueError(f"unscheduled must be inferred|never|always, got {unscheduled!r}")
+        key = (e.class_key, policy, rule[0] if rule else "(global)")
+        tally[key] = tally.get(key, 0) + 1
+    sched.unscheduled_report = [
+        {"class": c, "policy": p, "rule": r, "n": k}
+        for (c, p, r), k in sorted(tally.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
     n = len(sched.entries)
+    pol_txt = unscheduled + "".join(f", {pat}->{pol}" for pat, pol in class_rules)
     sched.source = source if hit == n else f"{source}+{unscheduled}"
-    sched.note = f"{hit}/{n} elements dated by {source}; the other {n - hit}: {unscheduled}"
+    sched.note = f"{hit}/{n} elements dated by {source}; the other {n - hit}: {pol_txt}"
     unknown = len(set(dates) - {e.global_id for e in sched.entries})
     if unknown:
         sched.note += f"; {unknown} scheduled ids match no part"
@@ -435,6 +479,24 @@ def _support_edges(
     return edges
 
 
+def _ply_part_classes(path: str) -> Tuple[str, ...]:
+    """Part classes an assembly mesh records in its PLY header (``comment part_classes ...``,
+    written by ``ifc-to-ply --group-by assembly``); empty for anything else."""
+    if not path.lower().endswith(".ply"):
+        return ()
+    try:
+        with open(path, "rb") as fh:
+            for _ in range(64):
+                line = fh.readline().decode("latin1").strip()
+                if line.startswith("comment part_classes"):
+                    return tuple(line.split()[2:])
+                if not line or line == "end_header":
+                    break
+    except OSError:
+        pass
+    return ()
+
+
 def infer_schedule(
     parts_dir: str,
     level_tol: float = 1.5,
@@ -446,6 +508,7 @@ def infer_schedule(
     table: Optional[Dict[str, Tuple[float, float]]] = None,
     day0: str = "",
     unscheduled: str = "inferred",
+    class_rules: Sequence[Tuple[str, str]] = (),
 ) -> Schedule:
     """Build a schedule respecting support and storey order.
 
@@ -477,6 +540,7 @@ def infer_schedule(
             else:
                 boxes[i] = np.zeros(6)
 
+    part_cls = [_ply_part_classes(parts[f]) for f in files]
     levels = _levels_from_bases(boxes[:, 2], level_tol)
     edges = _support_edges(boxes, support_tol)
     classes = [meta.get(f, {}).get("ifc_class", "") for f in files]
@@ -545,6 +609,7 @@ def infer_schedule(
             finish_day=float(finish[i]),
             duration_days=float(finish[i] - start[i]),
             supports=";".join(sorted(files[a] for a in edges[i])),
+            part_classes=";".join(part_cls[i]),
         )
         for i in range(len(files))
     ]
@@ -552,12 +617,12 @@ def infer_schedule(
     sched = Schedule(entries, "inferred", "support-respecting, inferred from geometry")
 
     if table:
-        apply_dates(sched, table, "table", unscheduled)
+        apply_dates(sched, table, "table", unscheduled, class_rules)
         sched.day0 = day0
     elif ifc_path:
         dates = read_ifc_schedule(ifc_path)
         if dates:
-            apply_dates(sched, dates, "ifc", unscheduled)
+            apply_dates(sched, dates, "ifc", unscheduled, class_rules)
     return sched
 
 
@@ -580,6 +645,7 @@ def write_schedule(schedule: Schedule, path: str) -> str:
                 "day0": schedule.day0,
                 "duration_days": schedule.duration_days,
                 "n_elements": len(schedule.entries),
+                "unscheduled": schedule.unscheduled_report,
             },
             fh,
             indent=2,
@@ -607,6 +673,7 @@ def load_schedule(path: str) -> Schedule:
                     duration_days=float(row["duration_days"]),
                     supports=row.get("supports", ""),
                     source=row.get("source", "inferred"),
+                    part_classes=row.get("part_classes", "") or "",
                 )
             )
     meta_path = os.path.splitext(path)[0] + ".json"
@@ -614,7 +681,8 @@ def load_schedule(path: str) -> Schedule:
     if os.path.exists(meta_path):
         with open(meta_path) as fh:
             meta = json.load(fh)
-    return Schedule(entries, meta.get("source", "loaded"), meta.get("note", ""), meta.get("day0", ""))
+    return Schedule(entries, meta.get("source", "loaded"), meta.get("note", ""), meta.get("day0", ""),
+                    meta.get("unscheduled", []) or [])
 
 
 def elements_at(schedule: Schedule, day: float) -> List[ScheduleEntry]:
@@ -717,18 +785,21 @@ def write_epoch(
     return info
 
 
-def check_precedence(schedule: Schedule) -> List[str]:
-    """Every element must finish after everything it bears on.
+def check_precedence(schedule: Schedule, tol_days: float = 0.0) -> List[str]:
+    """Every element must start after everything it bears on has finished.
 
     The whole point of inferring support geometrically is this guarantee,
-    so it is asserted rather than assumed.
+    so it is asserted rather than assumed. ``tol_days`` forgives overlaps up
+    to that long: on real programme dates, tasks routinely overlap by hours
+    (measured on Postiaukio: 1,536 "violations" at zero tolerance), which is
+    scheduling granularity, not an element erected before its support.
     """
     by_file = schedule.by_filename()
     problems = []
     for e in schedule.entries:
         for s in filter(None, e.supports.split(";")):
             sup = by_file.get(s)
-            if sup is not None and sup.finish_day > e.start_day + 1e-9:
+            if sup is not None and sup.finish_day > e.start_day + tol_days + 1e-9:
                 problems.append(
                     f"{e.filename} ({e.ifc_class}) starts on day {e.start_day:g} "
                     f"but bears on {s} which finishes on day {sup.finish_day:g}"
@@ -778,6 +849,16 @@ def add_schedule_args(p) -> None:
                    help="elements the IFC/table schedule does not list: keep the geometric estimate, "
                         "never build them, or have them from day 0. Default: never with --table "
                         "(the geometric estimate has no calendar), inferred with --ifc")
+    p.add_argument("--unscheduled-before", action="append", default=[], metavar="CLASSES",
+                   help="comma list of classes present from day 0 when unscheduled, whatever "
+                        "--unscheduled says (e.g. IfcFooting,IfcPile). Matches the element class "
+                        "or, for an assembly, any part class; 'name:GLOB' matches the name. "
+                        "Repeatable")
+    p.add_argument("--unscheduled-never", action="append", default=[], metavar="CLASSES",
+                   help="same, for classes never built when unscheduled")
+    p.add_argument("--precedence-tol-days", type=float, default=1.0, metavar="D",
+                   help="report support-precedence violations only when an element starts more "
+                        "than D days before its support finishes (default 1)")
     p.add_argument("--at", action="append", default=None, metavar="DAY",
                    help="epoch: a day number or, with a calendar schedule, a date; repeatable")
     p.add_argument("--every", type=float, default=None, metavar="N",
@@ -798,11 +879,70 @@ def build_or_load(a, parts_dir: str, progress: Optional[bool]) -> Schedule:
     return infer_schedule(parts_dir, level_tol=a.level_tol, support_tol=a.support_tol,
                           crew_size=a.crew_size, duration_scale=a.duration_scale, ifc_path=a.ifc,
                           progress=progress, table=table, day0=day0,
-                          unscheduled=a.unscheduled or ("never" if a.table else "inferred"))
+                          unscheduled=a.unscheduled or ("never" if a.table else "inferred"),
+                          class_rules=class_rules_from_args(a))
 
 
-def epoch_tag(day: float) -> str:
-    return f"day_{day:g}"
+def class_rules_from_args(a) -> List[Tuple[str, str]]:
+    """``--unscheduled-before`` / ``--unscheduled-never`` as ordered (pattern, policy) rules."""
+    rules: List[Tuple[str, str]] = []
+    for opt, pol in (("unscheduled_before", "always"), ("unscheduled_never", "never")):
+        for chunk in getattr(a, opt, None) or []:
+            rules += [(t.strip(), pol) for t in chunk.split(",") if t.strip()]
+    return rules
+
+
+def print_schedule_report(sched: Schedule, tol_days: float = 1.0) -> None:
+    """Summary, the per-class unscheduled outcome, and support precedence (shared CLI output)."""
+    print(sched.summary())
+    if sched.note:
+        print(f"  {sched.note}")
+    if sched.day0:
+        print(f"  day 0 = {sched.day0}")
+    if sched.unscheduled_report:
+        print("  unscheduled elements, per class:")
+        for r in sched.unscheduled_report:
+            what = {"always": "present from day 0", "never": "never built",
+                    "inferred": "geometric estimate"}[str(r["policy"])]
+            print(f"    {r['n']:>5}  {r['class']:<44} {what}  [{r['rule']}]")
+    problems = check_precedence(sched, tol_days)
+    n_all = len(check_precedence(sched, 0.0))
+    within = n_all - len(problems)
+    on_never = sum(1 for m in problems if m.endswith("finishes on day inf"))
+    print(f"  support precedence (tolerance {tol_days:g} d): "
+          f"{'OK' if not problems else str(len(problems)) + ' VIOLATIONS'}"
+          + (f" ({on_never} on a support that is never built)" if on_never else "")
+          + (f"; {within} overlap(s) within tolerance ignored" if within else ""))
+    for msg in problems[:5]:
+        print(f"    {msg}")
+
+
+def epoch_tag(day: float, day0: str = "") -> str:
+    """Epoch directory name: the calendar date when the schedule has a day 0 (``2023-06-11``),
+    else ``day_<n>``. Use :func:`epoch_tags` for a list, which keeps names unique."""
+    if not day0:
+        return f"day_{day:g}"
+    return _epoch_time(day, day0).strftime("%Y-%m-%d")
+
+
+def _epoch_time(day: float, day0: str):
+    import datetime as _dt
+
+    return _dt.datetime.fromisoformat(day0) + _dt.timedelta(days=day)
+
+
+def epoch_tags(days: Sequence[float], day0: str = "") -> List[str]:
+    """Names for several epochs. Dates when there is a day 0; epochs falling on the same date get
+    the time of day as well (``2023-06-11T1935``) so no two share a directory."""
+    tags = [epoch_tag(d, day0) for d in days]
+    if day0:
+        dup = {t for t in tags if tags.count(t) > 1}
+        tags = [(_epoch_time(d, day0).strftime("%Y-%m-%dT%H%M") if t in dup else t)
+                for t, d in zip(tags, days)]
+        dup = {t for t in tags if tags.count(t) > 1}
+        tags = [(_epoch_time(d, day0).strftime("%Y-%m-%dT%H%M%S") if t in dup else t)
+                for t, d in zip(tags, days)]
+    return tags
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -833,22 +973,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not a.load:
         out = a.output or os.path.join(a.parts_dir, "schedule.csv")
         write_schedule(sched, out)
-    print(sched.summary())
-    if sched.note:
-        print(f"  {sched.note}")
-    if sched.day0:
-        print(f"  day 0 = {sched.day0}")
-    problems = check_precedence(sched)
-    print(
-        f"  support precedence: {'OK' if not problems else str(len(problems)) + ' VIOLATIONS'}"
-    )
-    for msg in problems[:5]:
-        print(f"    {msg}")
+    print_schedule_report(sched, a.precedence_tol_days)
     if not a.load:
         print(f"wrote {out}")
 
-    for day in epoch_days(sched, a.at or [], a.every, a.start, a.end):
-        d = os.path.join(a.epoch_dir, epoch_tag(day))
+    days = epoch_days(sched, a.at or [], a.every, a.start, a.end)
+    for day, tag in zip(days, epoch_tags(days, sched.day0)):
+        d = os.path.join(a.epoch_dir, tag)
         try:
             info = write_epoch(a.parts_dir, sched, day, d, progress=a.progress)
         except ValueError as exc:   # nothing built yet at that day
