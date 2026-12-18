@@ -187,8 +187,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return rc
         date = ""
         if sched.day0:
-            import datetime as _dt
-            date = (_dt.datetime.fromisoformat(sched.day0) + _dt.timedelta(days=d)).date().isoformat()
+            date = _schedule._epoch_time(d, sched.day0).date().isoformat()   # nearest second (see there)
         rows.append({"day": repr(float(d)), "date": date, "built": n_b, "absent": n_a, "epoch_parts": ep,
                      "designed_built": os.path.join(out, "designed", tag),
                      "designed_absent": os.path.join(out, "absent", tag),

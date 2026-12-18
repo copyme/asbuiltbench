@@ -39,3 +39,14 @@ def test_epoch_days_include_the_end_and_first_finish():
     assert len(S.elements_at(sch, days[0])) == 1    # the rounded first day still includes A
     sch.day0 = "2023-05-25T00:00:00"
     assert S.parse_day("2023-05-30", sch.day0) == 5.0
+
+
+def test_epoch_asked_as_a_date_is_named_after_that_date():
+    """Day 0 with a time of day + epoch days rounded to 6 decimals used to put 2023-06-22 at
+    23:59:59.9 the day before, so the epoch directory was named 2023-06-21 (Postiaukio, 18 Dec)."""
+    from asbuiltbench import schedule as S
+    day0 = "2023-05-25T11:55:10"          # Postiaukio: the old naming gave 2023-06-21, -07-19, -08-30
+    for date in ("2023-06-22", "2023-07-20", "2023-08-31", "2023-06-01"):
+        d = round(S.parse_day(date, day0), 6)                     # as epoch_days rounds it
+        assert S.epoch_tag(d, day0) == date
+    assert S.epoch_tags([round(S.parse_day("2023-06-22", day0), 6)], day0) == ["2023-06-22"]

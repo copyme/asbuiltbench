@@ -1,5 +1,6 @@
 """B6: E57 (real scans with poses) to PLY + stations, streamed in chunks."""
 import math
+import os
 
 import numpy as np
 import pytest
@@ -89,3 +90,66 @@ def test_per_scan_shift_stride_and_attributes(e57file, tmp_path):
     for prop in ("property float intensity", "property uchar red", "property int scan_index"):
         assert prop in head
     assert "shift 525000.000000 181000.000000 0.000000" in head
+
+
+@pytest.fixture
+def corrupt_e57(tmp_path):
+    """Three scans; one byte flipped in the middle of the (large) middle scan's binary data, so
+    libE57Format's page checksum fails while reading it -- like ConSLAM epoch 1."""
+    path = str(tmp_path / "corrupt.e57")
+    w = pye57.E57(path, mode="w")
+    a, b, c = _scan(3000, 1), _scan(300_000, 2), _scan(2000, 3)
+    w.write_scan_raw(a, name="A", rotation=[1.0, 0, 0, 0], translation=T0)
+    w.write_scan_raw(b, name="B", rotation=[1.0, 0, 0, 0], translation=T1)
+    w.write_scan_raw(c, name="C", rotation=[1.0, 0, 0, 0], translation=T0 + 1.0)
+    w.close()
+    size = os.path.getsize(path)
+    with open(path, "r+b") as fh:            # the middle of the file lies inside scan B's data
+        fh.seek(size // 2)
+        byte = fh.read(1)
+        fh.seek(size // 2)
+        fh.write(bytes([byte[0] ^ 0xFF]))
+    return path, a, c
+
+
+def test_unreadable_scan_is_dropped_whole_and_the_rest_converted(corrupt_e57, tmp_path):
+    path, a, c = corrupt_e57
+    out = str(tmp_path / "scans.ply")
+    written, st_path, st = E.convert_e57(path, out, chunk=5000)
+    assert [s.skipped != "" for s in st] == [False, True, False]
+    assert "checksum" in st[1].skipped and st[1].n_points == 0
+    xyz, scan = _read_point_cloud(out, "scan_index")
+    ea, ec = _expected(a, [1, 0, 0, 0], T0), _expected(c, [1, 0, 0, 0], T0 + 1.0)
+    assert len(xyz) == len(ea) + len(ec)          # nothing of B left in the PLY
+    assert set(np.unique(scan)) == {0, 2}          # scan_index keeps the file position
+    assert np.allclose(xyz[scan == 0], ea, atol=1e-9) and np.allclose(xyz[scan == 2], ec, atol=1e-9)
+    lines = [l.split() for l in open(st_path) if not l.startswith("#")]
+    assert [l[0] for l in lines] == ["A", "C"]
+    assert any(l.startswith("# skipped B ") for l in open(st_path))
+
+
+def test_unreadable_scan_per_scan_and_strict(corrupt_e57, tmp_path):
+    path, _, _ = corrupt_e57
+    written, _, st = E.convert_e57(path, str(tmp_path / "s.ply"), per_scan=True, chunk=5000)
+    assert [os.path.basename(w) for w in written] == ["s_A.ply", "s_C.ply"]
+    assert not os.path.exists(str(tmp_path / "s_B.ply"))
+    from pye57.libe57 import E57Exception
+    with pytest.raises(E57Exception):
+        E.convert_e57(path, str(tmp_path / "t.ply"), strict=True, chunk=5000)
+
+
+def test_zero_range_placeholders_are_dropped(tmp_path):
+    """Valid-flagged points at range 0 (no return; ConSLAM has ~9 % per scan) must not pile up at
+    the station."""
+    d = _scan(1000, 5)
+    for k in ("cartesianX", "cartesianY", "cartesianZ"):
+        d[k][::4] = 0.0                                   # 250 placeholders at the scanner origin
+    path = str(tmp_path / "z.e57")
+    w = pye57.E57(path, mode="w")
+    w.write_scan_raw(d, name="Z", rotation=[1.0, 0, 0, 0], translation=T1)
+    w.close()
+    out = str(tmp_path / "z.ply")
+    _, _, st = E.convert_e57(path, out)
+    xyz, _ = _read_point_cloud(out, None)
+    assert len(xyz) == 750 and st[0].n_points == 750 and st[0].n_zero_range == 250
+    assert np.min(np.linalg.norm(xyz - T1, axis=1)) > 1e-6     # nothing left at the station

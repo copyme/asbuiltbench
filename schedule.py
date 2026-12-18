@@ -926,9 +926,14 @@ def epoch_tag(day: float, day0: str = "") -> str:
 
 
 def _epoch_time(day: float, day0: str):
+    """Calendar time of an epoch day, to the nearest second. Epoch days are rounded to 6 decimals
+    (~0.09 s, :func:`epoch_days`), so an epoch asked for as a date ("2023-06-22") could come out a
+    fraction of a second before midnight and be NAMED after the previous day (2023-06-21): the
+    directories then did not match the dates asked for."""
     import datetime as _dt
 
-    return _dt.datetime.fromisoformat(day0) + _dt.timedelta(days=day)
+    t = _dt.datetime.fromisoformat(day0) + _dt.timedelta(days=day)
+    return (t + _dt.timedelta(microseconds=500_000)).replace(microsecond=0)
 
 
 def epoch_tags(days: Sequence[float], day0: str = "") -> List[str]:
