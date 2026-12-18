@@ -603,6 +603,11 @@ class IfcExtractor:
     # whole assembly -- a wall panel with its embedded plates and fixings -- not its parts).
     # Parts in no assembly stay single elements.
     group_by: str = "element"
+    # Regexes on the element Name: matching elements are skipped (listed in skip_report.txt next to
+    # the meshes). For elements whose geometry OpenCASCADE cannot evaluate in bounded memory -- Suvela's
+    # 9 "VSS tikkaat" ladder proxies each grow past 12 GB even at 5 cm mesh tolerance, and in the
+    # multi-threaded iterator took the 124 GB workstation down (18 Dec). No other knob helps them.
+    skip_names: Sequence[str] = ()
     elements: List[ExtractedElement] = field(default_factory=list, init=False)
     n_faces_split: int = field(default=0, init=False)
     n_faces_dropped: int = field(default=0, init=False)
@@ -701,6 +706,8 @@ class IfcExtractor:
         return path
 
     def _wanted(self, element) -> bool:
+        if self.skip_names and any(re.search(r, element.Name or "") for r in self.skip_names):
+            return False
         if self.include_classes and not any(
             element.is_a(c) for c in self.include_classes
         ):
@@ -723,6 +730,15 @@ class IfcExtractor:
         if self.group_by not in ("element", "assembly"):
             raise ValueError(f"group_by must be 'element' or 'assembly', got {self.group_by!r}")
         products = [p for p in model.by_type("IfcProduct") if self._wanted(p)]
+        if self.skip_names:
+            skipped_by_name = [p for p in model.by_type("IfcProduct")
+                               if any(re.search(r, p.Name or "") for r in self.skip_names)]
+            os.makedirs(self.output_dir, exist_ok=True)
+            with open(os.path.join(self.output_dir, "skip_report.txt"), "w") as fh:
+                fh.write(f"# skipped by --skip-name {list(self.skip_names)}: {len(skipped_by_name)} elements\n")
+                for p in skipped_by_name:
+                    fh.write(f"{p.is_a()} {p.GlobalId} {p.Name}\n")
+            bar.note(f"  skipped by name: {len(skipped_by_name)} element(s) (skip_report.txt)")
         n_all = len(model.by_type("IfcProduct"))
         bar.note(
             f"  parsed in {fmt_duration(time.monotonic() - t0)}: "
@@ -984,6 +1000,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("-o", "--output-dir", required=True)
     p.add_argument("--include", nargs="*", default=None, metavar="IfcClass")
     p.add_argument("--exclude", nargs="*", default=list(DEFAULT_EXCLUDED_CLASSES))
+    p.add_argument("--skip-name", action="append", default=[], metavar="REGEX",
+                   help="skip elements whose Name matches (repeatable); listed in skip_report.txt. "
+                        "For geometry that cannot be evaluated in bounded memory")
     p.add_argument(
         "--hole-policy", choices=["bridge", "outer", "triangulate"], default="bridge"
     )
@@ -1045,6 +1064,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             use_world_coords=not a.local_coords,
             progress=a.progress,
             group_by=a.group_by,
+            skip_names=a.skip_name,
         )
     except KeyboardInterrupt as exc:
         print(f"\n{exc}", file=sys.stderr)
